@@ -1,0 +1,33 @@
+# Ingress Abuse Reporter
+
+Read your own Traefik JSON access logs, identify repeated HTTP probes for sensitive files, and optionally submit the observed source IP to AbuseIPDB. The worker runs on Python 3.13 with SQLite and the standard library. The Compose service has no listening port.
+
+## Run with Docker Compose
+
+1. Copy `.env.example` to `.env`. On a Coolify host, the expected source is `/data/coolify/proxy/access.log`. Set `TRAEFIK_LOG_DIR` if the directory differs. Mount the directory so the worker can follow replacement files. The container runs as UID/GID `10001` and needs read access to `access.log` plus traversal of the mounted directory. Preserve that access through rotation.
+2. Start the dry run and review the reported evidence summaries.
+
+   ```sh
+   docker compose up -d --build
+   docker compose logs -f reporter
+   ```
+
+3. Verify with a known request that your Traefik logs give the correct visitor IP. After reviewing dry-run candidates, set `ABUSEIPDB_API_KEY` and `REPORT_MODE=live` in `.env`, then run `docker compose up -d` again. The same SQLite volume keeps the cursor and report history across recreates. Dry-run candidates cannot become live submissions.
+
+The initial run starts at the end of `access.log`. To inspect a recent copy offline, set `TRAEFIK_START=beginning` in dry-run mode and use a separate Compose project so it starts with a fresh volume. The detector considers requests up to ten minutes old. Test rotation in your environment. A copy-and-truncate rotation can discard requests written during the copy/truncate gap before the reader sees them.
+
+## Detection and reporting
+
+- A candidate needs at least three rejected GET/HEAD requests across at least two distinct probe types in ten minutes. The initial indicators are environment files, Git metadata, and WordPress configuration files. Ordinary login attempts, generic 4xx responses, and successful requests do not qualify on their own.
+- Traefik source attribution uses `ClientAddr`. A Cloudflare visitor header is accepted only when the connection peer belongs to a published Cloudflare CIDR. Keep the CIDR snapshot in `traefik.py` current. Cloudflare edge addresses, non-public IPs, and HTTP/3 records are excluded.
+- AbuseIPDB receives category 21, the observed IP, the latest observed timestamp, and a short summary of the matched probe types. Raw URLs, query strings, and headers are excluded. The worker waits at least 24 hours before reporting the same IP again, expires stale candidates, and backs off on API errors. Run one instance for the initial pilot so it has a single report history.
+- For optional **NetBird previews**, set `NETBIRD_URL` to your management origin (`https://…`) and `NETBIRD_TOKEN` to a token with read access to service events. The worker polls `GET /api/events/proxy`, whose event IDs survive polling overlaps. Confirm that the event source IP matches a known visitor. NetBird's documented HTTP labels do not establish TCP transport, so these events produce dry-run summaries even with Traefik live reporting enabled.
+
+See the [AbuseIPDB report API](https://docs.abuseipdb.com/#report-endpoint), [reporting policy](https://www.abuseipdb.com/reporting-policy), [Cloudflare CIDRs](https://www.cloudflare.com/ips/), and [NetBird event API](https://docs.netbird.io/api/resources/events#list-all-reverse-proxy-access-logs).
+
+## Local verification
+
+```sh
+PYTHONPATH=src uv run pytest -q
+docker compose config --quiet
+```

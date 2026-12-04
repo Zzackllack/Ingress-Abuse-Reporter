@@ -1,0 +1,33 @@
+services:
+  reporter:
+    build: .
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      STATE_DIR: /data
+      TRAEFIK_LOG: /logs/access.log
+      TRAEFIK_START: ${TRAEFIK_START:-end}
+      REPORT_MODE: ${REPORT_MODE:-dry-run}
+      ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
+      NETBIRD_URL: ${NETBIRD_URL:-}
+      NETBIRD_TOKEN: ${NETBIRD_TOKEN:-}
+    volumes:
+      - state:/data
+      - type: bind
+        source: ${TRAEFIK_LOG_DIR:-/data/coolify/proxy}
+        target: /logs
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: [CMD, python, -c, "import os, time; assert time.time() - os.stat('/data/heartbeat').st_mtime < 300"]
+      interval: 30s
+      timeout: 3s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  state:

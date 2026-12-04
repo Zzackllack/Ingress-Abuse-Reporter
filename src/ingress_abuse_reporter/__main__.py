@@ -1,0 +1,177 @@
+import argparse
+import fcntl
+import logging
+import os
+import signal
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from itertools import batched
+from pathlib import Path
+from threading import Event
+
+from .netbird import NetBirdError, NetBirdSource
+from .reporting import Reporter, ReportError, describe
+from .store import Store
+from .traefik import read_batch
+
+LOG = logging.getLogger("ingress-abuse-reporter")
+POLL_SECONDS = 30
+NETBIRD_LAG = timedelta(seconds=10)
+NETBIRD_OVERLAP = timedelta(minutes=2)
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    state_dir: Path
+    traefik_log: Path | None
+    traefik_start_at_end: bool
+    netbird_url: str
+    netbird_token: str
+    live: bool
+    abuseipdb_key: str
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        traefik_log = os.environ.get("TRAEFIK_LOG", "")
+        netbird_url = os.environ.get("NETBIRD_URL", "").strip()
+        netbird_token = os.environ.get("NETBIRD_TOKEN", "").strip()
+        key = os.environ.get("ABUSEIPDB_API_KEY", "").strip()
+        mode = os.environ.get("REPORT_MODE", "dry-run")
+        start = os.environ.get("TRAEFIK_START", "end")
+        if mode not in {"dry-run", "live"}:
+            raise ValueError("REPORT_MODE must be dry-run or live")
+        if start not in {"end", "beginning"}:
+            raise ValueError("TRAEFIK_START must be end or beginning")
+        if bool(netbird_url) != bool(netbird_token):
+            raise ValueError("NETBIRD_URL and NETBIRD_TOKEN must be supplied together")
+        if not traefik_log and not netbird_url:
+            raise ValueError("configure a Traefik log path or a NetBird API source")
+        if mode == "live" and not key:
+            raise ValueError("live reporting requires ABUSEIPDB_API_KEY")
+        if mode == "live" and start != "end":
+            raise ValueError("live reporting cannot start by replaying a Traefik file")
+        return cls(
+            Path(os.environ.get("STATE_DIR", "./data")),
+            Path(traefik_log) if traefik_log else None,
+            start == "end",
+            netbird_url,
+            netbird_token,
+            mode == "live",
+            key,
+        )
+
+
+def poll_netbird(source: NetBirdSource, store: Store, now: datetime) -> None:
+    cutoff = now - NETBIRD_LAG
+    checkpoint = store.checkpoint("netbird")
+    if checkpoint is None:
+        store.save_checkpoint("netbird", cutoff.isoformat())
+        return
+    previous = datetime.fromisoformat(checkpoint)
+    if previous >= cutoff:
+        return
+    start = max(previous - NETBIRD_OVERLAP, cutoff - timedelta(minutes=10))
+    # The API's HTTP protocol label does not attest that the transport was TCP.
+    # Use these events for previews until that is independently established.
+    for events in batched(source.events(start, cutoff), 100):
+        store.ingest("netbird", events, int(now.timestamp()), preview=True)
+    store.save_checkpoint("netbird", cutoff.isoformat())
+
+
+def process_reports(store: Store, reporter: Reporter | None, now: int) -> None:
+    paused_until = int(store.checkpoint("report-pause") or "0")
+    for candidate in store.due(now, live=reporter is not None):
+        if candidate.preview:
+            LOG.info("dry-run %s %s", candidate.ip, describe(candidate))
+            store.finish(candidate, now)
+            continue
+        if reporter is None or now < paused_until:
+            continue
+        try:
+            reporter.send(candidate)
+        except ReportError as error:
+            LOG.warning("report deferred or rejected for %s: %s", candidate.ip, error)
+            if error.delay is None:
+                store.finish(candidate, now)
+                continue
+            store.retry(candidate, now, error.delay)
+            if error.pause:
+                paused_until = now + error.delay
+                store.save_checkpoint("report-pause", str(paused_until))
+        else:
+            LOG.info("reported %s", candidate.ip)
+            store.finish(candidate, now)
+
+
+def serve(settings: Settings, store: Store, stop: Event, *, once: bool) -> None:
+    reporter = Reporter(settings.abuseipdb_key) if settings.live else None
+    netbird = (
+        NetBirdSource(settings.netbird_url, settings.netbird_token)
+        if settings.netbird_url
+        else None
+    )
+    next_poll = 0.0
+    file_missing = False
+    LOG.info("running in %s mode", "live" if settings.live else "dry-run")
+    while not stop.is_set():
+        now = datetime.now(UTC)
+        timestamp = int(now.timestamp())
+        if settings.traefik_log:
+            source = f"traefik:{settings.traefik_log}"
+            try:
+                cursor, events = read_batch(
+                    settings.traefik_log,
+                    store.checkpoint(source),
+                    start_at_end=settings.traefik_start_at_end,
+                )
+                store.ingest(
+                    source, events, timestamp, preview=not settings.live, checkpoint=cursor
+                )
+                file_missing = False
+            except FileNotFoundError:
+                if not file_missing:
+                    LOG.warning("waiting for Traefik log at %s", settings.traefik_log)
+                    file_missing = True
+        if netbird and time.monotonic() >= next_poll:
+            try:
+                poll_netbird(netbird, store, now)
+            except NetBirdError as error:
+                LOG.warning("NetBird poll failed: %s", error)
+            next_poll = time.monotonic() + POLL_SECONDS
+        process_reports(store, reporter, timestamp)
+        (settings.state_dir / "heartbeat").touch()
+        if once:
+            return
+        stop.wait(2)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Watch HTTP ingress logs for sustained probing.")
+    parser.add_argument("--once", action="store_true", help="process one batch and exit")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    stop = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    try:
+        settings = Settings.from_env()
+        settings.state_dir.mkdir(parents=True, exist_ok=True)
+        with (settings.state_dir / "worker.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("another reporter already owns this state directory") from None
+            store = Store(settings.state_dir / "reporter.sqlite3")
+            try:
+                serve(settings, store, stop, once=args.once)
+            finally:
+                store.close()
+    except (ValueError, NetBirdError) as error:
+        LOG.error("%s", error)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
