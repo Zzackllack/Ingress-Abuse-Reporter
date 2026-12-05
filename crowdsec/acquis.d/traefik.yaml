@@ -1,0 +1,4 @@
+filenames:
+  - /data/coolify/proxy/access.log
+labels:
+  type: traefik

@@ -1,0 +1,10 @@
+type: http
+name: ingress_abuse_reporter
+log_level: info
+format: |
+  {{ . | toJson }}
+url: http://ingress-abuse-reporter:8081/v1/crowdsec/alerts
+method: POST
+headers:
+  Authorization: Bearer REPLACE_WITH_SHARED_INGRESS_ABUSE_TOKEN
+  Content-Type: application/json

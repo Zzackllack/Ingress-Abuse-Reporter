@@ -26,6 +26,12 @@ class NoRedirect(HTTPRedirectHandler):
 
 def describe(candidate: Candidate) -> str:
     observed_at = datetime.fromtimestamp(candidate.observed_at, UTC).isoformat(timespec="seconds")
+    if candidate.scenario:
+        return (
+            f"CrowdSec detected {candidate.indicators} in Traefik access logs. "
+            f"Verified HTTP requests retained in the alert: {candidate.hits}. "
+            f"Alert ended: {observed_at}."
+        )
     return (
         f"Observed {candidate.hits} rejected HTTP requests probing for sensitive files "
         f"in a 10-minute window. Indicators: {candidate.indicators}. "

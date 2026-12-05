@@ -16,6 +16,10 @@ Read your own Traefik JSON access logs, identify repeated HTTP probes for sensit
 
 The initial run starts at the end of `access.log`. To inspect a recent copy offline, set `TRAEFIK_START=beginning` in dry-run mode and use a separate Compose project so it starts with a fresh volume. The detector considers requests up to ten minutes old. Test rotation in your environment. A copy-and-truncate rotation can discard requests written during the copy/truncate gap before the reader sees them.
 
+## Use CrowdSec for detection
+
+For public Traefik hosts, the local CrowdSec agent reads the access log and sends alerts to your existing central API on the central CrowdSec host. The reporter receives selected alerts over that API's private Docker network and keeps the existing SQLite queue and AbuseIPDB cooldown. See [the CrowdSec setup](crowdsec/README.md).
+
 ## Detection and reporting
 
 - A candidate needs at least three rejected GET/HEAD requests across at least two distinct probe types in ten minutes. The initial indicators are environment files, Git metadata, and WordPress configuration files. Ordinary login attempts, generic 4xx responses, and successful requests do not qualify on their own.

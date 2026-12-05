@@ -1,0 +1,41 @@
+name: local/ingress-abuse-traefik
+description: Preserve raw Traefik peer/header/protocol fields and normalize the event source IP.
+filter: "evt.Parsed.program startsWith 'traefik' && evt.Unmarshaled.traefik.ClientAddr != nil"
+onsuccess: continue
+statics:
+  - meta: ingress_client_addr
+    expression: "evt.Unmarshaled.traefik.ClientAddr"
+  - meta: ingress_cf_connecting_ip
+    expression: "evt.Unmarshaled.traefik['request_Cf-Connecting-Ip'] ?? ''"
+  - meta: ingress_request_protocol
+    expression: "evt.Unmarshaled.traefik.RequestProtocol ?? ''"
+  # Traefik ClientAddr is host:port; brackets make IPv6 unambiguous.
+  - parsed: ingress_peer_ip
+    expression: "evt.Unmarshaled.traefik.ClientAddr startsWith '[' ? replace(Split(evt.Unmarshaled.traefik.ClientAddr, ']')[0], '[', '') : Split(evt.Unmarshaled.traefik.ClientAddr, ':')[0]"
+  # Cloudflare's header is considered only when the TCP peer is in its published ranges.
+  - meta: source_ip
+    expression: >-
+      IsIP(evt.Parsed.ingress_peer_ip) && (IpInRange(evt.Parsed.ingress_peer_ip, '173.245.48.0/20') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '103.21.244.0/22') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '103.22.200.0/22') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '103.31.4.0/22') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '141.101.64.0/18') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '108.162.192.0/18') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '190.93.240.0/20') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '188.114.96.0/20') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '197.234.240.0/22') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '198.41.128.0/17') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '162.158.0.0/15') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '104.16.0.0/13') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '104.24.0.0/14') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '172.64.0.0/13') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '131.0.72.0/22') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '2400:cb00::/32') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '2606:4700::/32') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '2803:f800::/32') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '2405:b500::/32') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '2405:8100::/32') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '2a06:98c0::/29') ||
+      IpInRange(evt.Parsed.ingress_peer_ip, '2c0f:f248::/32'))
+      ? (IsIP(evt.Meta.ingress_cf_connecting_ip) ? evt.Meta.ingress_cf_connecting_ip : '0.0.0.0')
+      : (IsIP(evt.Parsed.ingress_peer_ip) ? evt.Parsed.ingress_peer_ip : '0.0.0.0')

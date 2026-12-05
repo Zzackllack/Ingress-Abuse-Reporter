@@ -32,9 +32,14 @@ class Store:
                     ip TEXT NOT NULL, preview INTEGER NOT NULL,
                     observed_at INTEGER NOT NULL, hits INTEGER NOT NULL, indicators TEXT NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, finished INTEGER,
+                    scenario TEXT,
                     PRIMARY KEY (ip, preview)
                 );
                 """)
+            if not any(
+                row["name"] == "scenario" for row in self.db.execute("PRAGMA table_info(reports)")
+            ):
+                self.db.execute("ALTER TABLE reports ADD COLUMN scenario TEXT")
 
     def close(self) -> None:
         self.db.close()
@@ -92,23 +97,42 @@ class Store:
         hits = sum(row["hits"] for row in rows)
         if len(rows) < MIN_INDICATORS or hits < MIN_HITS:
             return
-        self.db.execute(
-            """INSERT INTO reports(ip, preview, observed_at, hits, indicators, due)
-               VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT(ip, preview) DO UPDATE SET
-                   observed_at=excluded.observed_at, hits=excluded.hits,
-                   indicators=excluded.indicators, due=excluded.due, attempts=0, finished=NULL
-               WHERE reports.finished <= ?""",
-            (
+        self._queue_candidate(
+            Candidate(
                 ip,
-                preview,
                 max(row["latest"] for row in rows),
                 hits,
                 ", ".join(row["indicator"] for row in rows),
+                preview,
+                0,
+            ),
+            now,
+        )
+
+    def queue_alerts(self, candidates: Iterable[Candidate], now: int) -> int:
+        with self.db:
+            return sum(self._queue_candidate(candidate, now) for candidate in candidates)
+
+    def _queue_candidate(self, candidate: Candidate, now: int) -> int:
+        return self.db.execute(
+            """INSERT INTO reports(ip, preview, observed_at, hits, indicators, due, scenario)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(ip, preview) DO UPDATE SET
+                   observed_at=excluded.observed_at, hits=excluded.hits,
+                   indicators=excluded.indicators, due=excluded.due, attempts=0, finished=NULL,
+                   scenario=excluded.scenario
+               WHERE reports.finished <= ?""",
+            (
+                candidate.ip,
+                candidate.preview,
+                candidate.observed_at,
+                candidate.hits,
+                candidate.indicators,
                 now,
+                candidate.scenario,
                 now - DAY_SECONDS,
             ),
-        )
+        ).rowcount
 
     def due(self, now: int, *, live: bool) -> list[Candidate]:
         with self.db:
@@ -120,7 +144,7 @@ class Store:
             self.db.execute("DELETE FROM observations WHERE observed_at < ?", (now - DAY_SECONDS,))
             self.db.execute("DELETE FROM reports WHERE finished < ?", (now - 2 * DAY_SECONDS,))
             rows = self.db.execute(
-                """SELECT ip, observed_at, hits, indicators, preview, attempts FROM reports
+                """SELECT ip, observed_at, hits, indicators, preview, attempts, scenario FROM reports
                    WHERE due <= ? AND finished IS NULL AND (preview OR ?) ORDER BY due LIMIT 20""",
                 (now, live),
             ).fetchall()

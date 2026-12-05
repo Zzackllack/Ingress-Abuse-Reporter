@@ -1,0 +1,9 @@
+# Import as an isolated profile before the normal default profile. This only
+# forwards matching IP alerts; it intentionally creates no remediation decision.
+name: ingress_abuse_reporter
+filters:
+  - "Alert.MachineID == 'edge-01' && Alert.GetScope() == 'Ip' && Alert.GetScenario() in ['crowdsecurity/http-sensitive-files', 'crowdsecurity/http-path-traversal-probing'] && Alert.GetValue() != ''"
+decisions: []
+notifications:
+  - ingress_abuse_reporter
+on_success: break

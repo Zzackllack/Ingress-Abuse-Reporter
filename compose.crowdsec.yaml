@@ -1,0 +1,36 @@
+services:
+  reporter:
+    build: .
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      STATE_DIR: /data
+      REPORT_MODE: ${REPORT_MODE:-dry-run}
+      ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
+      CROWDSEC_WEBHOOK_TOKEN: ${CROWDSEC_WEBHOOK_TOKEN:?Set the shared CrowdSec webhook token}
+      CROWDSEC_MACHINES: ${CROWDSEC_MACHINES:?Set approved CrowdSec machine names}
+      NETBIRD_URL: ${NETBIRD_URL:-}
+      NETBIRD_TOKEN: ${NETBIRD_TOKEN:-}
+    volumes:
+      - state:/data
+    networks:
+      crowdsec:
+        aliases:
+          - ingress-abuse-reporter
+    healthcheck:
+      test: [CMD, python, -c, "import os, time; assert time.time() - os.stat('/data/heartbeat').st_mtime < 300"]
+      interval: 30s
+      timeout: 3s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  state:
+
+networks:
+  crowdsec:
+    external: true
+    name: ${CROWDSEC_NETWORK:?Set the existing private CrowdSec Docker network}

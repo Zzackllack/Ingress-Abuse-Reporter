@@ -19,3 +19,4 @@ class Candidate:
     indicators: str
     preview: bool
     attempts: int
+    scenario: str | None = None

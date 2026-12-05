@@ -105,11 +105,13 @@ def _peer_ip(client_addr: object) -> IPAddress | None:
             end = value.find("]")
             if end < 0 or value[end + 1 :].startswith(":") is False:
                 return None
-            host = value[1:end]
+            host, port = value[1:end], value[end + 2 :]
         else:
-            host, separator, _port = value.rpartition(":")
+            host, separator, port = value.rpartition(":")
             if not separator or ":" in host:
                 return None
+        if not (port.isascii() and port.isdecimal() and len(port) <= 5 and 0 < int(port) <= 65535):
+            return None
         return ipaddress.ip_address(host)
     except ValueError:
         return None
@@ -127,22 +129,24 @@ def _header_ip(value: object) -> IPAddress | None:
         return None
 
 
-def _observation(row: object) -> Observation | None:
-    if not isinstance(row, dict):
-        return None
-    peer = _peer_ip(row.get("ClientAddr"))
-    if peer is None:
-        return None
-    client = peer
-    if is_cloudflare_address(peer):
-        # Traefik names logged request headers request_<Header-Name>.
-        forwarded = row.get("request_Cf-Connecting-Ip")
-        client = _header_ip(forwarded)
-        if client is None or is_cloudflare_address(client):
-            return None
+def verified_client(client_addr: object, cloudflare_header: object) -> IPAddress | None:
+    peer = _peer_ip(client_addr)
+    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped is not None:
+        peer = peer.ipv4_mapped
+    if peer is None or not is_cloudflare_address(peer):
+        return peer
+    return _header_ip(cloudflare_header)
 
-    protocol = row.get("RequestProtocol")
-    if not isinstance(protocol, str) or not protocol.startswith(("HTTP/1.", "HTTP/2")):
+
+def is_tcp_http(protocol: object) -> bool:
+    return protocol in ("HTTP/1.0", "HTTP/1.1", "HTTP/2.0")
+
+
+def _observation(row: object) -> Observation | None:
+    if not isinstance(row, dict) or not is_tcp_http(row.get("RequestProtocol")):
+        return None
+    client = verified_client(row.get("ClientAddr"), row.get("request_Cf-Connecting-Ip"))
+    if client is None or is_cloudflare_address(client):
         return None
     method, path = row.get("RequestMethod"), row.get("RequestPath")
     status, timestamp = row.get("DownstreamStatus"), row.get("StartUTC")

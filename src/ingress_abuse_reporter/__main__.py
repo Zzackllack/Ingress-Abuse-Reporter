@@ -4,12 +4,14 @@ import logging
 import os
 import signal
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from pathlib import Path
 from threading import Event
 
+from .crowdsec import CrowdSecServer
 from .netbird import NetBirdError, NetBirdSource
 from .reporting import Reporter, ReportError, describe
 from .store import Store
@@ -30,6 +32,8 @@ class Settings:
     netbird_token: str
     live: bool
     abuseipdb_key: str
+    crowdsec_token: str
+    crowdsec_machines: frozenset[str]
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -37,6 +41,8 @@ class Settings:
         netbird_url = os.environ.get("NETBIRD_URL", "").strip()
         netbird_token = os.environ.get("NETBIRD_TOKEN", "").strip()
         key = os.environ.get("ABUSEIPDB_API_KEY", "").strip()
+        crowdsec_token = os.environ.get("CROWDSEC_WEBHOOK_TOKEN", "").strip()
+        crowdsec_machines = frozenset(os.environ.get("CROWDSEC_MACHINES", "").split())
         mode = os.environ.get("REPORT_MODE", "dry-run")
         start = os.environ.get("TRAEFIK_START", "end")
         if mode not in {"dry-run", "live"}:
@@ -45,8 +51,23 @@ class Settings:
             raise ValueError("TRAEFIK_START must be end or beginning")
         if bool(netbird_url) != bool(netbird_token):
             raise ValueError("NETBIRD_URL and NETBIRD_TOKEN must be supplied together")
-        if not traefik_log and not netbird_url:
-            raise ValueError("configure a Traefik log path or a NetBird API source")
+        if crowdsec_token and (
+            len(crowdsec_token) < 32
+            or not crowdsec_token.isascii()
+            or not crowdsec_token.isprintable()
+            or any(char.isspace() for char in crowdsec_token)
+        ):
+            raise ValueError(
+                "CROWDSEC_WEBHOOK_TOKEN needs at least 32 non-whitespace ASCII characters"
+            )
+        if bool(crowdsec_token) != bool(crowdsec_machines):
+            raise ValueError(
+                "CROWDSEC_WEBHOOK_TOKEN and CROWDSEC_MACHINES must be supplied together"
+            )
+        if crowdsec_token and traefik_log:
+            raise ValueError("use either CrowdSec or direct Traefik detection for this worker")
+        if not (traefik_log or netbird_url or crowdsec_token):
+            raise ValueError("configure a Traefik log, NetBird API, or CrowdSec alerts")
         if mode == "live" and not key:
             raise ValueError("live reporting requires ABUSEIPDB_API_KEY")
         if mode == "live" and start != "end":
@@ -59,6 +80,8 @@ class Settings:
             netbird_token,
             mode == "live",
             key,
+            crowdsec_token,
+            crowdsec_machines,
         )
 
 
@@ -104,7 +127,14 @@ def process_reports(store: Store, reporter: Reporter | None, now: int) -> None:
             store.finish(candidate, now)
 
 
-def serve(settings: Settings, store: Store, stop: Event, *, once: bool) -> None:
+def serve(
+    settings: Settings,
+    store: Store,
+    stop: Event,
+    receiver: CrowdSecServer | None,
+    *,
+    once: bool,
+) -> None:
     reporter = Reporter(settings.abuseipdb_key) if settings.live else None
     netbird = (
         NetBirdSource(settings.netbird_url, settings.netbird_token)
@@ -115,6 +145,8 @@ def serve(settings: Settings, store: Store, stop: Event, *, once: bool) -> None:
     file_missing = False
     LOG.info("running in %s mode", "live" if settings.live else "dry-run")
     while not stop.is_set():
+        if receiver is not None:
+            receiver.handle_request()
         now = datetime.now(UTC)
         timestamp = int(now.timestamp())
         if settings.traefik_log:
@@ -143,7 +175,8 @@ def serve(settings: Settings, store: Store, stop: Event, *, once: bool) -> None:
         (settings.state_dir / "heartbeat").touch()
         if once:
             return
-        stop.wait(2)
+        if receiver is None:
+            stop.wait(2)
 
 
 def main() -> int:
@@ -156,6 +189,8 @@ def main() -> int:
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     try:
         settings = Settings.from_env()
+        if args.once and settings.crowdsec_token:
+            raise ValueError("CrowdSec webhook mode requires a long-running worker")
         settings.state_dir.mkdir(parents=True, exist_ok=True)
         with (settings.state_dir / "worker.lock").open("a") as lock:
             try:
@@ -164,10 +199,22 @@ def main() -> int:
                 raise ValueError("another reporter already owns this state directory") from None
             store = Store(settings.state_dir / "reporter.sqlite3")
             try:
-                serve(settings, store, stop, once=args.once)
+                listener = (
+                    CrowdSecServer(
+                        ("0.0.0.0", 8081),
+                        settings.crowdsec_token,
+                        settings.crowdsec_machines,
+                        store,
+                        live=settings.live,
+                    )
+                    if settings.crowdsec_token
+                    else nullcontext(None)
+                )
+                with listener as receiver:
+                    serve(settings, store, stop, receiver, once=args.once)
             finally:
                 store.close()
-    except (ValueError, NetBirdError) as error:
+    except (ValueError, NetBirdError, OSError) as error:
         LOG.error("%s", error)
         return 2
     return 0
