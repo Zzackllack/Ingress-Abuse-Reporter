@@ -18,7 +18,7 @@ The initial run starts at the end of `access.log`. To inspect a recent copy offl
 
 ## Use CrowdSec for detection
 
-For public Traefik hosts, the local CrowdSec agent reads the access log and sends alerts to your existing central API on the central CrowdSec host. The reporter classifies alerts against a pinned CrowdSec Hub inventory, keeps a local audit trail, and queues verified cases under an explicit live report policy. See [the CrowdSec setup](crowdsec/README.md) and [the scenario policy](crowdsec/POLICY.md).
+Run a local CrowdSec agent on each Traefik host to read its access log and send alerts to a central CrowdSec API over a private network. The reporter classifies alerts against a pinned CrowdSec Hub inventory, keeps a local audit trail, and queues verified cases under an explicit live report policy. See [the CrowdSec setup](crowdsec/README.md) and [the scenario policy](crowdsec/POLICY.md).
 
 ## Direct log detection and reporting
 

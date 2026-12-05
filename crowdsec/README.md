@@ -1,14 +1,14 @@
 # CrowdSec setup
 
-Run one reporter on the central CrowdSec host. Each Traefik host runs a local CrowdSec agent that reads its access log and sends alerts to the central CrowdSec API over a private network. Start with `edge-01` and the reporter in dry-run mode.
+Run one reporter alongside your central CrowdSec API (LAPI). Each Traefik host runs a local CrowdSec agent that reads its access log and sends alerts to LAPI over a private network. Start with one Traefik host and the reporter in dry-run mode. The steps use `edge-01` as an example agent machine ID.
 
 ## On the central CrowdSec host
 
-1. Set `CROWDSEC_NETWORK` to the private Docker network used by the central CrowdSec container and `CROWDSEC_MACHINES=edge-01` in the reporter's `.env`. Generate a random `CROWDSEC_WEBHOOK_TOKEN` with `openssl rand -hex 32`. Keep `REPORT_MODE=dry-run`.
+1. Set `CROWDSEC_NETWORK` to the private Docker network used by the central CrowdSec container and `CROWDSEC_MACHINES` to your enrolled agent's machine ID in the reporter's `.env`. Generate a random `CROWDSEC_WEBHOOK_TOKEN` with `openssl rand -hex 32`. Keep `REPORT_MODE=dry-run`.
 2. Start the reporter with `docker compose -f compose.crowdsec.yaml up -d --build`. It listens at `http://ingress-abuse-reporter:8081/v1/crowdsec/alerts` on the shared Docker network.
-3. Install the [HTTP notification](notifications/ingress-abuse-reporter.yaml) under `/etc/crowdsec/notifications/` in the central container. Set its Bearer token to the same value. Prepend the [example profiles](profiles/ingress-abuse-reporter.yaml) to `/etc/crowdsec/profiles.yaml.local` as separate YAML documents. Validate with `crowdsec -t -no-cs` before restarting the central service.
+3. Install the [HTTP notification](notifications/ingress-abuse-reporter.yaml) under `/etc/crowdsec/notifications/` in the central container. Set its Bearer token to the same value. Generate profiles for your enrolled agent using the command below and prepend the output to `/etc/crowdsec/profiles.yaml.local` as separate YAML documents. Validate with `crowdsec -t -no-cs` before restarting the central service. The [example profiles](profiles/ingress-abuse-reporter.yaml) show the expected output for `edge-01`.
 
-The first profile observes the pinned Traefik cases and any other alert that retains Traefik parser evidence. It stops those alerts before the default ban profile. The second forwards other alerts from the approved machines for audit and lets the existing profiles process those alerts normally. Regenerate the profiles when adding another Traefik host or the central CrowdSec host's local agent. Use the same `CROWDSEC_MACHINES` list for the receiver and the generated profiles.
+The first profile observes the pinned Traefik cases and any other alert that retains Traefik parser evidence. It stops those alerts before the default ban profile. The second forwards other alerts from the approved machines for audit and lets the existing profiles process those alerts normally. Regenerate the profiles whenever `CROWDSEC_MACHINES` changes.
 
 ```sh
 docker compose -f compose.crowdsec.yaml exec -T reporter \
@@ -23,7 +23,7 @@ Install `crowdsecurity/traefik` on the local agent after the central profiles ar
 sudo cscli collections install crowdsecurity/traefik
 ```
 
-Install [the acquisition file](acquis.d/traefik.yaml) in `/etc/crowdsec/acquis.d/` and [the IP parser](parsers/s02-enrich/ingress-abuse-traefik.yaml) in `/etc/crowdsec/parsers/s02-enrich/`. Validate with `sudo crowdsec -t`, restart the local agent, and check `sudo cscli metrics show acquisition` for reads of `/data/coolify/proxy/access.log`. Verify a known direct or Cloudflare request with `cscli explain`. the central CrowdSec host needs a separate local agent enrolled in its existing central API to read its own Traefik logs.
+Install [the acquisition file](acquis.d/traefik.yaml) in `/etc/crowdsec/acquis.d/` and [the IP parser](parsers/s02-enrich/ingress-abuse-traefik.yaml) in `/etc/crowdsec/parsers/s02-enrich/`. Adjust the acquisition path if Traefik logs to a different directory. Validate with `sudo crowdsec -t`, restart the local agent, and check `sudo cscli metrics show acquisition` for reads of the access log. Verify a known direct or Cloudflare request with `cscli explain`. If the central host also runs Traefik, enroll its local CrowdSec agent as well.
 
 The parser accepts Cloudflare's visitor header only from a listed Cloudflare peer. The reporter checks those original fields and the protocol in every retained event. Keep the Cloudflare network lists in the parser and the reporter synchronized.
 
