@@ -73,7 +73,7 @@ class ReporterTest(unittest.TestCase):
         self.assertEqual(
             fields["comment"][0],
             "Automated report by Ingress Abuse Reporter. "
-            "Traefik logged 3 rejected HTTP requests probing for sensitive files within 10 minutes. "
+            "HTTP access logs show 3 rejected requests probing for sensitive files within 10 minutes. "
             "Known targets: Git metadata, WordPress configuration, environment file. "
             "Observed methods: GET (3). Observed response codes: 404 (3). "
             "Most recent request at 2027-01-15 08:00:00 UTC.",

@@ -35,13 +35,13 @@ def describe(candidate: Candidate) -> str:
     requests = "request" if hits == 1 else "requests"
     if candidate.scenario:
         detection = (
-            f"CrowdSec flagged {indicators} in Traefik access logs. "
-            f"The alert retained {hits} verified HTTP {requests}."
+            f"Detected {indicators} in HTTP access logs. "
+            f"Evidence includes {hits} verified HTTP {requests}."
         )
         timing = f"Alert ended at {observed_at}."
     else:
         detection = (
-            f"Traefik logged {hits} rejected HTTP {requests} probing for sensitive files "
+            f"HTTP access logs show {hits} rejected {requests} probing for sensitive files "
             f"within 10 minutes. Known targets: {indicators}."
         )
         timing = f"Most recent request at {observed_at}."

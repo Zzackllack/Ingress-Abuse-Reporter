@@ -12,8 +12,8 @@ of retained events required in addition to the scenario’s own threshold.
 The reporter submits the verified client IP, category IDs, the alert end time
 in UTC, and a branded comment. Example for a sensitive-file alert (category 21).
 
-> Automated report by Ingress Abuse Reporter. CrowdSec flagged probing for
-> sensitive files in Traefik access logs. The alert retained 1 verified HTTP
+> Automated report by Ingress Abuse Reporter. Detected probing for
+> sensitive files in HTTP access logs. Evidence includes 1 verified HTTP
 > request. Known targets: environment file. Observed methods: GET (1).
 > Observed response codes: 404 (1). Alert ended at 2027-01-15 08:00:00 UTC.
 
