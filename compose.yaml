@@ -1,6 +1,6 @@
 services:
   reporter:
-    build: .
+    image: ${INGRESS_ABUSE_REPORTER_IMAGE:-ghcr.io/zzackllack/ingress-abuse-reporter:main}
     init: true
     restart: unless-stopped
     read_only: true

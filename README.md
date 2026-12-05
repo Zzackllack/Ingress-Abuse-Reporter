@@ -4,15 +4,22 @@ Read your own Traefik JSON access logs, identify repeated HTTP probes for sensit
 
 ## Run with Docker Compose
 
+Every push to `main` publishes a Docker image for Linux AMD64 and ARM64 to the
+[GitHub Container Registry](https://github.com/Zzackllack/Ingress-Abuse-Reporter/pkgs/container/ingress-abuse-reporter).
+For Docker without Compose, pull it with `docker pull ghcr.io/zzackllack/ingress-abuse-reporter:main`.
+
 1. Copy `.env.example` to `.env`. On a Coolify host, the expected source is `/data/coolify/proxy/access.log`. Set `TRAEFIK_LOG_DIR` if the directory differs. Mount the directory so the worker can follow replacement files. The container runs as UID/GID `10001` and needs read access to `access.log` plus traversal of the mounted directory. Preserve that access through rotation.
 2. Start the dry run and review the reported evidence summaries.
 
    ```sh
-   docker compose up -d --build
+   docker compose up -d --pull always
    docker compose logs -f reporter
    ```
 
 3. Verify with a known request that your Traefik logs give the correct visitor IP. After reviewing dry-run candidates, set `ABUSEIPDB_API_KEY` and `REPORT_MODE=live` in `.env`, then run `docker compose up -d` again. The same SQLite volume keeps the cursor and report history across recreates. Dry-run candidates cannot become live submissions.
+
+Run `docker compose up -d --pull always` again to update. To pin a build, set
+`INGRESS_ABUSE_REPORTER_IMAGE` in `.env` to the full `:sha-<commit-sha>` image reference or its digest.
 
 The initial run starts at the end of `access.log`. To inspect a recent copy offline, set `TRAEFIK_START=beginning` in dry-run mode and use a separate Compose project so it starts with a fresh volume. The detector considers requests up to ten minutes old. Test rotation in your environment. A copy-and-truncate rotation can discard requests written during the copy/truncate gap before the reader sees them.
 
@@ -34,4 +41,11 @@ See the [AbuseIPDB report API](https://docs.abuseipdb.com/#report-endpoint), [re
 ```sh
 PYTHONPATH=src uv run pytest -q
 docker compose config --quiet
+```
+
+To run a local build with Compose:
+
+```sh
+docker build -t ingress-abuse-reporter:local .
+INGRESS_ABUSE_REPORTER_IMAGE=ingress-abuse-reporter:local docker compose up -d
 ```

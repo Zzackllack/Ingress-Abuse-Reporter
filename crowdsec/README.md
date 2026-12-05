@@ -5,7 +5,7 @@ Run one reporter alongside your central CrowdSec API (LAPI). Each Traefik host r
 ## On the central CrowdSec host
 
 1. Set `CROWDSEC_NETWORK` to the private Docker network used by the central CrowdSec container and `CROWDSEC_MACHINES` to your enrolled agent's machine ID in the reporter's `.env`. Generate a random `CROWDSEC_WEBHOOK_TOKEN` with `openssl rand -hex 32`. Keep `REPORT_MODE=dry-run`.
-2. Start the reporter with `docker compose -f compose.crowdsec.yaml up -d --build`. It listens at `http://ingress-abuse-reporter:8081/v1/crowdsec/alerts` on the shared Docker network.
+2. Start the reporter with `docker compose -f compose.crowdsec.yaml up -d --pull always`. It listens at `http://ingress-abuse-reporter:8081/v1/crowdsec/alerts` on the shared Docker network.
 3. Install the [HTTP notification](notifications/ingress-abuse-reporter.yaml) under `/etc/crowdsec/notifications/` in the central container. Set its Bearer token to the same value. Generate profiles for your enrolled agent using the command below and prepend the output to `/etc/crowdsec/profiles.yaml.local` as separate YAML documents. Validate with `crowdsec -t -no-cs` before restarting the central service. The [example profiles](profiles/ingress-abuse-reporter.yaml) show the expected output for `edge-01`.
 
 The first profile observes the pinned Traefik cases and any other alert that retains Traefik parser evidence. It stops those alerts before the default ban profile. The second forwards other alerts from the approved machines for audit and lets the existing profiles process those alerts normally. Regenerate the profiles whenever `CROWDSEC_MACHINES` changes.
