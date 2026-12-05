@@ -1,26 +1,43 @@
 # CrowdSec setup
 
-Run one reporter on the central CrowdSec host. On each Traefik host, the local CrowdSec agent reads the Traefik access file and sends alerts to the existing central CrowdSec API over a private network. Start with `edge-01`.
+Run one reporter on the central CrowdSec host. Each Traefik host runs a local CrowdSec agent that reads its access log and sends alerts to the central CrowdSec API over a private network. Start with `edge-01` and the reporter in dry-run mode.
 
 ## On the central CrowdSec host
 
-1. Set `CROWDSEC_NETWORK` in the reporter's `.env` to the private Docker network used by the central CrowdSec container. Set `CROWDSEC_MACHINES=edge-01` and generate a random `CROWDSEC_WEBHOOK_TOKEN`, for example with `openssl rand -hex 32`. Keep `REPORT_MODE=dry-run` for the pilot.
-2. Run `docker compose -f compose.crowdsec.yaml up -d --build`. The receiver is reachable as `http://ingress-abuse-reporter:8081/v1/crowdsec/alerts` on the shared Docker network.
-3. Put the [notification](notifications/ingress-abuse-reporter.yaml) under the central container's `/etc/crowdsec/notifications/` and set its Bearer token to the same value. Prepend the [pilot profile](profiles/ingress-abuse-reporter.yaml) via `/etc/crowdsec/profiles.yaml.local`. If that file exists, add the profile as a separate YAML document, scoped to the pilot machine. Validate the central configuration with `crowdsec -t -no-cs` before restarting the central service. The pilot profile stops those two scenarios before they reach the default ban profile.
+1. Set `CROWDSEC_NETWORK` to the private Docker network used by the central CrowdSec container and `CROWDSEC_MACHINES=edge-01` in the reporter's `.env`. Generate a random `CROWDSEC_WEBHOOK_TOKEN` with `openssl rand -hex 32`. Keep `REPORT_MODE=dry-run`.
+2. Start the reporter with `docker compose -f compose.crowdsec.yaml up -d --build`. It listens at `http://ingress-abuse-reporter:8081/v1/crowdsec/alerts` on the shared Docker network.
+3. Install the [HTTP notification](notifications/ingress-abuse-reporter.yaml) under `/etc/crowdsec/notifications/` in the central container. Set its Bearer token to the same value. Prepend the [example profiles](profiles/ingress-abuse-reporter.yaml) to `/etc/crowdsec/profiles.yaml.local` as separate YAML documents. Validate with `crowdsec -t -no-cs` before restarting the central service.
 
-## On the Traefik host
-
-Install the stock Traefik parser and the two reporting scenarios on the **local agent**. Keep the pilot limited to these two rules so unrelated HTTP scenarios do not reach the central ban profile.
+The first profile observes the pinned Traefik cases and any other alert that retains Traefik parser evidence. It stops those alerts before the default ban profile. The second forwards other alerts from the approved machines for audit and lets the existing profiles process those alerts normally. Regenerate the profiles when adding another Traefik host or the central CrowdSec host's local agent. Use the same `CROWDSEC_MACHINES` list for the receiver and the generated profiles.
 
 ```sh
-sudo cscli parsers install crowdsecurity/non-syslog crowdsecurity/traefik-logs crowdsecurity/http-logs
-sudo cscli scenarios install crowdsecurity/http-sensitive-files crowdsecurity/http-path-traversal-probing
+docker compose -f compose.crowdsec.yaml exec -T reporter \
+  python -m ingress_abuse_reporter --render-crowdsec-profiles
 ```
 
-Install [the acquisition file](acquis.d/traefik.yaml) in `/etc/crowdsec/acquis.d/` and [the IP parser](parsers/s02-enrich/ingress-abuse-traefik.yaml) in `/etc/crowdsec/parsers/s02-enrich/`. Validate with `sudo crowdsec -t`, restart the local agent, and check `sudo cscli metrics show acquisition` for reads of `/data/coolify/proxy/access.log`. Verify a known direct or Cloudflare request with `cscli explain` before relying on its attribution.
+## On each Traefik host
 
-The IP parser uses Traefik's socket peer. It accepts the Cloudflare visitor header only from a listed Cloudflare peer. The reporter checks those original fields and the protocol in every retained event again before queuing a report. Keep both Cloudflare network lists synchronized.
+Install `crowdsecurity/traefik` on the local agent after the central profiles are loaded. The profiles cover the Traefik scenarios in this project's pinned Hub revision. Review new scenarios that omit Traefik event metadata before enabling them so the observation profile covers them.
 
-Check the reporter's dry-run logs and confirm that the parser selects the original client IP before adding another host. Add each new host to both the central profile and the space-separated `CROWDSEC_MACHINES` list. For the central CrowdSec host's own Traefik file, run a separate host agent enrolled in the existing central API.
+```sh
+sudo cscli collections install crowdsecurity/traefik
+```
 
-Live reporting requires `REPORT_MODE=live` and `ABUSEIPDB_API_KEY`. The reporter keeps simulated alerts and NetBird API events in preview mode. CrowdSec reports use category 21 and a summary of the verified scenario and event count.
+Install [the acquisition file](acquis.d/traefik.yaml) in `/etc/crowdsec/acquis.d/` and [the IP parser](parsers/s02-enrich/ingress-abuse-traefik.yaml) in `/etc/crowdsec/parsers/s02-enrich/`. Validate with `sudo crowdsec -t`, restart the local agent, and check `sudo cscli metrics show acquisition` for reads of `/data/coolify/proxy/access.log`. Verify a known direct or Cloudflare request with `cscli explain`. the central CrowdSec host needs a separate local agent enrolled in its existing central API to read its own Traefik logs.
+
+The parser accepts Cloudflare's visitor header only from a listed Cloudflare peer. The reporter checks those original fields and the protocol in every retained event. Keep the Cloudflare network lists in the parser and the reporter synchronized.
+
+## Review and enable reporting
+
+```sh
+docker compose -f compose.crowdsec.yaml exec -T reporter \
+  python -m ingress_abuse_reporter --crowdsec-stats
+docker compose -f compose.crowdsec.yaml exec -T reporter \
+  python -m ingress_abuse_reporter --crowdsec-catalog
+```
+
+The stats are 14 UTC days of delivery counts by scenario and outcome. Webhook retries can count again. The audit table stores only dates, scenario names, reasons, and counts. The catalog lists every public Hub item in the pinned snapshot, the 50 Traefik runtime names, and the 33 [reviewed report rules](POLICY.md). Items outside those rules are observation-only. The public Hub inventory includes rule bundles, so bundled WAF subrules and private content are outside the item counts.
+
+Live reporting requires `REPORT_MODE=live` and `ABUSEIPDB_API_KEY`. `CROWDSEC_LIVE_SCENARIOS` is a space-separated list of exact runtime names. Its default selects the two original rules. Set it empty to keep all CrowdSec reports in preview. Added rules require explicit selection and a matching Hub version and digest. `revision-unverified` counts preview alerts whose installed rule has drifted or omitted revision evidence. Set `REPORT_DAILY_LIMIT` to cap this reporter's attempts per UTC day. An empty value follows AbuseIPDB's quota responses. Simulated alerts, NetBird events, and alerts from detectors without verified Traefik evidence stay out of public submissions.
+
+To reproduce the inventory from the pinned Hub source, run `uv run python tools/update_crowdsec_catalog.py --checkout /path/to/crowdsec-hub`. The tool verifies the revision, index digest, and indexed files. Re-review scenario semantics and regenerate the profile when changing the pin.

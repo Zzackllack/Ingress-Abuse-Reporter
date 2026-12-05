@@ -165,3 +165,146 @@ def test_v01_database_is_upgraded_in_place(tmp_path: Path):
         [candidate] = store.due(NOW, live=False)
         assert candidate.scenario is None
         assert candidate.indicators == "Git metadata"
+
+
+def test_all_traefik_cases_are_classified_with_distinct_observe_and_report_behavior():
+    from ingress_abuse_reporter.crowdsec import assess_alert
+    from ingress_abuse_reporter.crowdsec_catalog import inventory
+    from ingress_abuse_reporter.crowdsec_rules import REPORT_RULES
+
+    data = inventory()
+    traefik = set(data["traefik_scenarios"])
+    assert REPORT_RULES.keys() < traefik
+    for name in traefik:
+        result = assess_alert(alert(scenario=name), MACHINES, NOW, live=False)
+        assert result.scenario == name
+        assert (result.candidate is not None) == (name in REPORT_RULES)
+        if result.candidate:
+            assert result.candidate.preview
+            assert result.candidate.categories == REPORT_RULES[name].categories
+
+
+def test_new_sqli_rule_requires_opt_in_and_verified_runtime_revision():
+    from ingress_abuse_reporter.crowdsec import assess_alert
+    from ingress_abuse_reporter.crowdsec_catalog import inventory
+
+    name = "crowdsecurity/http-sqli-probbing-detection"
+    data = inventory()
+    item = data["scenario_versions"][data["scenario_ids"][name]]
+    payload = {
+        **alert(scenario=name),
+        "kind": "crowdsec",
+        "scenario_version": item["version"],
+        "scenario_hash": item["digest"],
+    }
+    default = assess_alert(payload, MACHINES, NOW, live=True)
+    assert default.candidate is not None and default.candidate.preview
+    opted_in = assess_alert(payload, MACHINES, NOW, live=True, live_scenarios=frozenset({name}))
+    assert opted_in.candidate is not None and not opted_in.candidate.preview
+    assert opted_in.candidate.categories == (16,)
+    payload["scenario_hash"] = "unexpected-digest"
+    drifted = assess_alert(payload, MACHINES, NOW, live=True, live_scenarios=frozenset({name}))
+    assert drifted.outcome == "revision-unverified"
+    assert drifted.candidate is not None and drifted.candidate.preview
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        ({"kind": "capi"}, "external-origin"),
+        ({"kind": "cscli"}, "external-origin"),
+        ({"decisions": [{"origin": "lists"}]}, "external-origin"),
+        ({"kind": "waf"}, "other-detector"),
+        ({"scenario": "crowdsecurity/ssh-bf"}, "observation-only"),
+        ({"scenario": "custom/unknown"}, "observation-only"),
+    ],
+)
+def test_other_detectors_decisions_and_unknown_rules_are_audited(fields, expected):
+    from ingress_abuse_reporter.crowdsec import assess_alert
+
+    result = assess_alert({**alert(), **fields}, MACHINES, NOW, live=True)
+    assert result.outcome == expected
+    assert result.candidate is None
+
+
+def test_duplicate_evidence_metadata_prevents_reporting():
+    data = alert()
+    data["events"][0]["meta"].append({"key": "ingress_client_addr", "value": "1.1.1.1:443"})
+    assert candidate_from_alert(data, MACHINES, NOW, live=True) is None
+
+
+def test_audit_counts_persist_without_request_evidence(tmp_path: Path):
+    path = tmp_path / "state.sqlite3"
+    with closing(Store(path)) as store:
+        assert (
+            store.queue_alerts([], NOW, outcomes={("crowdsecurity/ssh-bf", "observation-only"): 2})
+            == 0
+        )
+        assert (
+            store.queue_alerts([], NOW, outcomes={("crowdsecurity/ssh-bf", "observation-only"): 1})
+            == 0
+        )
+    assert Store.crowdsec_stats(path, NOW) == [
+        {
+            "utc_date": "2027-01-15",
+            "scenario": "crowdsecurity/ssh-bf",
+            "outcome": "observation-only",
+            "deliveries": 3,
+        }
+    ]
+
+
+def test_generated_pilot_profile_matches_documented_example():
+    from ingress_abuse_reporter.crowdsec_catalog import render_profiles
+
+    project = Path(__file__).resolve().parents[1]
+    assert (
+        project / "crowdsec/profiles/ingress-abuse-reporter.yaml"
+    ).read_text() == render_profiles(MACHINES)
+
+
+def test_abandoned_submission_is_held_across_worker_restart(tmp_path: Path):
+    path = tmp_path / "state.sqlite3"
+    candidate = candidate_from_alert(alert(), MACHINES, NOW, live=True)
+    assert candidate is not None
+    with closing(Store(path)) as store:
+        store.queue_alerts([candidate], NOW)
+        assert store.reserve_submission(NOW, 2, candidate=candidate)
+    with closing(Store(path)) as restored:
+        assert restored.due(NOW + 1, live=True) == []
+        assert restored.due(NOW + 900, live=True) == [candidate]
+        assert restored.reserve_submission(NOW, 2)
+        assert not restored.reserve_submission(NOW, 2)
+
+
+def test_reports_use_selected_live_categories_and_local_quota(tmp_path: Path):
+    from unittest.mock import Mock
+
+    from ingress_abuse_reporter.__main__ import process_reports
+    from ingress_abuse_reporter.crowdsec import assess_alert
+    from ingress_abuse_reporter.crowdsec_catalog import inventory
+
+    rule = "crowdsecurity/http-sqli-probbing-detection"
+    data = inventory()
+    item = data["scenario_versions"][data["scenario_ids"][rule]]
+    payload = {
+        **alert(scenario=rule),
+        "scenario_version": item["version"],
+        "scenario_hash": item["digest"],
+    }
+    selection = frozenset({rule})
+    approved = assess_alert(payload, MACHINES, NOW, live=True, live_scenarios=selection).candidate
+    omitted = candidate_from_alert(
+        alert(source="1.1.1.1", visitor="1.1.1.1"),
+        MACHINES,
+        NOW,
+        live=True,
+    )
+    assert approved is not None and omitted is not None
+    reporter = Mock()
+    with closing(Store(tmp_path / "state.sqlite3")) as store:
+        store.queue_alerts([approved, omitted], NOW)
+        process_reports(store, reporter, NOW, daily_limit=1, live_scenarios=selection)
+        reporter.send.assert_called_once_with(approved)
+        assert approved.categories == (16,)
+        assert store.db.execute("SELECT attempts FROM submission_days").fetchone()[0] == 1

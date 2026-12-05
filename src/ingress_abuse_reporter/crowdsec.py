@@ -5,11 +5,15 @@ import json
 import logging
 import sqlite3
 import time
+from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import cast
 
+from .crowdsec_catalog import audit_scenario, verified_revision
+from .crowdsec_rules import REPORT_RULES
 from .detection import WINDOW_SECONDS, public_client_ip
 from .models import Candidate
 from .store import Store
@@ -17,62 +21,142 @@ from .traefik import is_tcp_http, verified_client
 
 LOG = logging.getLogger(__name__)
 ALERT_PATH = "/v1/crowdsec/alerts"
-SCENARIOS = {
-    "crowdsecurity/http-sensitive-files": "probing for sensitive files",
-    "crowdsecurity/http-path-traversal-probing": "path traversal probing",
+DEFAULT_LIVE_SCENARIOS = frozenset(
+    {
+        "crowdsecurity/http-sensitive-files",
+        "crowdsecurity/http-path-traversal-probing",
+    }
+)
+LOCALLY_OBSERVED_KINDS = {"", "crowdsec"}  # CrowdSec 1.7 omits kind.
+EXTERNAL_DECISION_ORIGINS = {
+    "capi",
+    "papi",
+    "lists",
+    "console",
+    "cscli",
+    "cscli-import",
+    "blocklist-import",
+    "remediation_sync",
 }
 MAX_BODY_BYTES = 1024 * 1024
+MAX_ALERTS = 256
+
+
+@dataclass(frozen=True, slots=True)
+class AlertAssessment:
+    scenario: str
+    outcome: str
+    candidate: Candidate | None = None
+
+
+def assess_alert(
+    alert: object,
+    machines: frozenset[str],
+    now: int,
+    *,
+    live: bool,
+    live_scenarios: frozenset[str] = DEFAULT_LIVE_SCENARIOS,
+) -> AlertAssessment:
+    if not isinstance(alert, dict):
+        return AlertAssessment("invalid", "malformed")
+    machine, scenario = alert.get("machine_id"), alert.get("scenario")
+    if not isinstance(machine, str) or machine not in machines:
+        return AlertAssessment("unapproved-machine", "unapproved-machine")
+    if not isinstance(scenario, str) or not scenario or len(scenario) > 256:
+        return AlertAssessment("invalid", "malformed")
+    kind = alert.get("kind", "")
+    if not isinstance(kind, str):
+        return AlertAssessment("invalid", "malformed")
+    key = audit_scenario(scenario, kind)
+    if _has_external_origin(alert):
+        return AlertAssessment(key, "external-origin")
+    if kind not in LOCALLY_OBSERVED_KINDS:
+        return AlertAssessment(key, "other-detector")
+
+    rule = REPORT_RULES.get(scenario)
+    if rule is None:
+        return AlertAssessment(key, "observation-only")
+    source = alert.get("source")
+    if not isinstance(source, dict) or str(source.get("scope", "")).lower() != "ip":
+        return AlertAssessment(key, "non-ip-scope")
+    address, value = source.get("ip"), source.get("value")
+    ip = public_client_ip(address) if isinstance(address, str) else None
+    if (
+        ip is None
+        or value is not None
+        and (not isinstance(value, str) or public_client_ip(value) != ip)
+    ):
+        return AlertAssessment(key, "unverified-source")
+    observed_at = _parse_timestamp(alert.get("stop_at"))
+    if observed_at is None:
+        return AlertAssessment(key, "malformed")
+    if not now - WINDOW_SECONDS <= observed_at <= now + 30:
+        return AlertAssessment(key, "outside-time-window")
+
+    events = alert.get("events")
+    if not isinstance(events, list) or len(events) < rule.minimum_events:
+        return AlertAssessment(key, "missing-evidence")
+    # CrowdSec stores a capped sample of alert events. Verify every retained
+    # request against the alert IP; the public comment gives that sample count.
+    if not all(_matches_traefik_event(event, ip) for event in events):
+        return AlertAssessment(key, "unverified-evidence")
+    revision_ok = scenario in DEFAULT_LIVE_SCENARIOS or verified_revision(
+        scenario, alert.get("scenario_version"), alert.get("scenario_hash")
+    )
+    preview = (
+        not live
+        or scenario not in live_scenarios
+        or not revision_ok
+        or alert.get("simulated") is not False
+    )
+    candidate = Candidate(
+        ip, observed_at, len(events), rule.description, preview, 0, scenario, rule.categories
+    )
+    if not revision_ok:
+        return AlertAssessment(key, "revision-unverified", candidate)
+    return AlertAssessment(key, "preview" if preview else "eligible", candidate)
+
+
+def _parse_timestamp(timestamp: object) -> int | None:
+    if not isinstance(timestamp, str):
+        return None
+    try:
+        when = datetime.fromisoformat(timestamp)
+        return int(when.timestamp()) if when.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _has_external_origin(alert: dict) -> bool:
+    def external(origin: object) -> bool:
+        return isinstance(origin, str) and origin.lower() in EXTERNAL_DECISION_ORIGINS
+
+    if alert.get("kind") in {"capi", "papi", "cscli"} or external(alert.get("origin")):
+        return True
+    decisions = alert.get("decisions")
+    return isinstance(decisions, list) and any(
+        isinstance(decision, dict) and external(decision.get("origin")) for decision in decisions
+    )
 
 
 def candidate_from_alert(
     alert: object, machines: frozenset[str], now: int, *, live: bool
 ) -> Candidate | None:
-    if not isinstance(alert, dict):
-        return None
-    machine, scenario = alert.get("machine_id"), alert.get("scenario")
-    if not isinstance(machine, str) or machine not in machines:
-        return None
-    if not isinstance(scenario, str) or scenario not in SCENARIOS:
-        return None
-    source = alert.get("source")
-    if not isinstance(source, dict) or str(source.get("scope", "")).lower() != "ip":
-        return None
-    address = source.get("ip")
-    ip = public_client_ip(address) if isinstance(address, str) else None
-    if ip is None:
-        return None
-    timestamp = alert.get("stop_at")
-    if not isinstance(timestamp, str):
-        return None
-    try:
-        when = datetime.fromisoformat(timestamp)
-        if when.tzinfo is None:
-            return None
-        observed_at = int(when.timestamp())
-    except (ValueError, OverflowError, OSError):
-        return None
-    if not now - WINDOW_SECONDS <= observed_at <= now + 30:
-        return None
-
-    events = alert.get("events")
-    if not isinstance(events, list) or not events:
-        return None
-    # The stock parser can group traffic under a CDN edge. Verify each retained
-    # event against the alert IP before allowing an AbuseIPDB submission.
-    if not all(_matches_traefik_event(event, ip) for event in events):
-        return None
-    preview = not live or alert.get("simulated") is not False
-    return Candidate(ip, observed_at, len(events), SCENARIOS[scenario], preview, 0, scenario)
+    return assess_alert(alert, machines, now, live=live).candidate
 
 
 def _matches_traefik_event(event: object, ip: str) -> bool:
     if not isinstance(event, dict) or not isinstance(event.get("meta"), list):
         return False
-    metadata = {
-        item["key"]: item.get("value")
-        for item in event["meta"]
-        if isinstance(item, dict) and isinstance(item.get("key"), str)
-    }
+    metadata = {}
+    required_keys = ("ingress_client_addr", "ingress_cf_connecting_ip", "ingress_request_protocol")
+    for item in event["meta"]:
+        if not isinstance(item, dict) or item.get("key") not in required_keys:
+            continue
+        key = item["key"]
+        if key in metadata:
+            return False
+        metadata[key] = item.get("value")
     if not is_tcp_http(metadata.get("ingress_request_protocol")):
         return False
     client = verified_client(
@@ -92,11 +176,13 @@ class CrowdSecServer(HTTPServer):
         store: Store,
         *,
         live: bool,
+        live_scenarios: frozenset[str] = DEFAULT_LIVE_SCENARIOS,
     ) -> None:
         self.expected_auth = f"Bearer {token}".encode()
         self.machines = machines
         self.store = store
         self.live = live
+        self.live_scenarios = live_scenarios
         super().__init__(address, CrowdSecHandler)
 
     def get_request(self):
@@ -138,15 +224,20 @@ class CrowdSecHandler(BaseHTTPRequestHandler):
         if not isinstance(alerts, list):
             self._reply(HTTPStatus.BAD_REQUEST)
             return
+        if len(alerts) > MAX_ALERTS:
+            self._reply(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
         now = int(time.time())
-        candidates = (
-            candidate
+        results = [
+            assess_alert(
+                alert, server.machines, now, live=server.live, live_scenarios=server.live_scenarios
+            )
             for alert in alerts
-            if (candidate := candidate_from_alert(alert, server.machines, now, live=server.live))
-            is not None
-        )
+        ]
+        candidates = [result.candidate for result in results if result.candidate is not None]
+        outcomes = Counter((result.scenario, result.outcome) for result in results)
         try:
-            queued = server.store.queue_alerts(candidates, now)
+            queued = server.store.queue_alerts(candidates, now, outcomes=outcomes)
         except sqlite3.Error as error:
             LOG.warning("CrowdSec queue write failed: %s", type(error).__name__)
             self._reply(HTTPStatus.SERVICE_UNAVAILABLE)

@@ -1,9 +1,15 @@
-# Import as an isolated profile before the normal default profile. This only
-# forwards matching IP alerts; it intentionally creates no remediation decision.
-name: ingress_abuse_reporter
+name: ingress_abuse_traefik_observe
 filters:
-  - "Alert.MachineID == 'edge-01' && Alert.GetScope() == 'Ip' && Alert.GetScenario() in ['crowdsecurity/http-sensitive-files', 'crowdsecurity/http-path-traversal-probing'] && Alert.GetValue() != ''"
+  - "Alert.MachineID in [\"edge-01\"] && (Alert.GetScenario() in [\"LePresidente/http-generic-401-bf\", \"LePresidente/http-generic-403-bf\", \"crowdsecurity/CVE-2017-9841\", \"crowdsecurity/CVE-2019-18935\", \"crowdsecurity/CVE-2022-26134\", \"crowdsecurity/CVE-2022-35914\", \"crowdsecurity/CVE-2022-37042\", \"crowdsecurity/CVE-2022-41082\", \"crowdsecurity/CVE-2022-41697\", \"crowdsecurity/CVE-2022-42889\", \"crowdsecurity/CVE-2022-44877\", \"crowdsecurity/CVE-2022-46169-bf\", \"crowdsecurity/CVE-2022-46169-cmd\", \"crowdsecurity/CVE-2023-22515\", \"crowdsecurity/CVE-2023-22518\", \"crowdsecurity/CVE-2023-49103\", \"crowdsecurity/CVE-2024-0012\", \"crowdsecurity/CVE-2024-38475\", \"crowdsecurity/CVE-2024-9474\", \"crowdsecurity/apache_log4j2_cve-2021-44228\", \"crowdsecurity/f5-big-ip-cve-2020-5902\", \"crowdsecurity/fortinet-cve-2018-13379\", \"crowdsecurity/fortinet-cve-2022-40684\", \"crowdsecurity/grafana-cve-2021-43798\", \"crowdsecurity/http-admin-interface-probing\", \"crowdsecurity/http-backdoors-attempts\", \"crowdsecurity/http-bad-user-agent\", \"crowdsecurity/http-crawl-non_statics\", \"crowdsecurity/http-cve-2021-41773\", \"crowdsecurity/http-cve-2021-42013\", \"crowdsecurity/http-cve-probing\", \"crowdsecurity/http-generic-bf\", \"crowdsecurity/http-generic-test\", \"crowdsecurity/http-open-proxy\", \"crowdsecurity/http-path-traversal-probing\", \"crowdsecurity/http-probing\", \"crowdsecurity/http-sap-interface-probing\", \"crowdsecurity/http-sensitive-files\", \"crowdsecurity/http-sqli-probbing-detection\", \"crowdsecurity/http-technology-probing\", \"crowdsecurity/http-wordpress-scan\", \"crowdsecurity/http-xss-probbing\", \"crowdsecurity/jira_cve-2021-26086\", \"crowdsecurity/netgear_rce\", \"crowdsecurity/pulse-secure-sslvpn-cve-2019-11510\", \"crowdsecurity/spring4shell_cve-2022-22965\", \"crowdsecurity/thinkphp-cve-2018-20062\", \"crowdsecurity/vmware-cve-2022-22954\", \"crowdsecurity/vmware-vcenter-vmsa-2021-0027\", \"ltsich/http-w00tw00t\"] || any(Alert.Events, {any(.Meta, {.Key == \"ingress_request_protocol\"})}))"
 decisions: []
 notifications:
   - ingress_abuse_reporter
 on_success: break
+---
+name: ingress_abuse_audit
+filters:
+  - "Alert.MachineID in [\"edge-01\"]"
+decisions: []
+notifications:
+  - ingress_abuse_reporter
+on_success: continue

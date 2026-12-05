@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from datetime import UTC, datetime
@@ -88,6 +89,41 @@ class ReporterTest(unittest.TestCase):
             self.assertEqual(reopened.due(NOW + 100, live=True), [])
             self.assertEqual(reopened.due(NOW + DAY_SECONDS, live=True), [])
 
+    def test_categories_survive_queue_retry_and_database_reopen(self):
+        candidate = Candidate(IP, NOW, 3, "Git metadata", False, 0, categories=(4, 21))
+        self.store.queue_alerts([candidate], NOW)
+        with closing(Store(self.path)) as reopened:
+            [queued] = reopened.due(NOW, live=True)
+            self.assertEqual(queued.categories, (4, 21))
+            reopened.retry(queued, NOW, 1)
+            [queued] = reopened.due(NOW + 1, live=True)
+            self.assertEqual(queued.categories, (4, 21))
+            reporter = Reporter("test-key")
+            response = BytesIO(json.dumps({"data": {"ipAddress": IP}}).encode())
+            with patch.object(reporter.opener, "open", return_value=response) as send:
+                reporter.send(queued)
+            fields = parse_qs(send.call_args.args[0].data.decode())
+            self.assertEqual(fields["categories"], ["4,21"])
+
+    def test_legacy_report_rows_migrate_to_web_app_attack_category(self):
+        self.store.close()
+        import sqlite3
+
+        with sqlite3.connect(self.path) as db:
+            db.execute("ALTER TABLE reports DROP COLUMN categories")
+        self.store = self.enterContext(closing(Store(self.path)))
+        self.store.queue_alerts([Candidate(IP, NOW, 3, "Git metadata", False, 0)], NOW)
+        [queued] = self.store.due(NOW, live=True)
+        self.assertEqual(queued.categories, (21,))
+
+    def test_daily_submission_reservations_are_bounded_by_utc_day(self):
+        limit = 2
+        self.assertTrue(self.store.reserve_submission(NOW, limit))
+        self.assertTrue(self.store.reserve_submission(NOW + 1, limit))
+        self.assertFalse(self.store.reserve_submission(NOW + 2, limit))
+        self.assertTrue(self.store.reserve_submission(NOW + DAY_SECONDS, limit))
+        self.assertTrue(self.store.reserve_submission(NOW, None))
+
     def test_429_pause_is_durable_and_preview_is_independent(self):
         from email.message import Message
         from urllib.error import HTTPError
@@ -108,3 +144,28 @@ class ReporterTest(unittest.TestCase):
     def test_reporter_refuses_preview_candidate(self):
         with self.assertRaises(ValueError):
             Reporter("unused").send(Candidate(IP, NOW, 3, "Git metadata", True, 0))
+
+    def test_reporter_rejects_invalid_categories(self):
+        for categories in [(), (0,), (24,), (True,), (21, 21)]:
+            with self.subTest(categories=categories), self.assertRaises(ValueError):
+                Reporter("unused").send(
+                    Candidate(IP, NOW, 3, "Git metadata", False, 0, categories=categories)
+                )
+
+    def test_rate_limit_uses_reset_header_when_retry_after_is_absent(self):
+        from email.message import Message
+        from urllib.error import HTTPError
+
+        headers = Message()
+        headers["X-RateLimit-Reset"] = str(int(time.time()) + 1800)
+        error = HTTPError("https://api.abuseipdb.com", 429, "limited", headers, None)
+        reporter = Reporter("test-key")
+        from ingress_abuse_reporter.reporting import ReportError
+
+        with (
+            patch.object(reporter.opener, "open", side_effect=error),
+            self.assertRaises(ReportError) as caught,
+        ):
+            reporter.send(Candidate(IP, NOW, 3, "Git metadata", False, 0))
+        self.assertGreaterEqual(caught.exception.delay, 900)
+        self.assertLessEqual(caught.exception.delay, 1800)

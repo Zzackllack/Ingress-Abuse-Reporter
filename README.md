@@ -1,6 +1,6 @@
 # Ingress Abuse Reporter
 
-Read your own Traefik JSON access logs, identify repeated HTTP probes for sensitive files, and optionally submit the observed source IP to AbuseIPDB. The worker runs on Python 3.13 with SQLite and the standard library. The Compose service has no listening port.
+Read your own Traefik JSON access logs, identify repeated HTTP probes for sensitive files, and optionally submit the observed source IP to AbuseIPDB. The worker runs on Python 3.13 with SQLite and the standard library. Direct log mode needs no listener. CrowdSec mode uses a webhook on a private Docker network.
 
 ## Run with Docker Compose
 
@@ -18,9 +18,9 @@ The initial run starts at the end of `access.log`. To inspect a recent copy offl
 
 ## Use CrowdSec for detection
 
-For public Traefik hosts, the local CrowdSec agent reads the access log and sends alerts to your existing central API on the central CrowdSec host. The reporter receives selected alerts over that API's private Docker network and keeps the existing SQLite queue and AbuseIPDB cooldown. See [the CrowdSec setup](crowdsec/README.md).
+For public Traefik hosts, the local CrowdSec agent reads the access log and sends alerts to your existing central API on the central CrowdSec host. The reporter classifies alerts against a pinned CrowdSec Hub inventory, keeps a local audit trail, and queues verified cases under an explicit live report policy. See [the CrowdSec setup](crowdsec/README.md) and [the scenario policy](crowdsec/POLICY.md).
 
-## Detection and reporting
+## Direct log detection and reporting
 
 - A candidate needs at least three rejected GET/HEAD requests across at least two distinct probe types in ten minutes. The initial indicators are environment files, Git metadata, and WordPress configuration files. Ordinary login attempts, generic 4xx responses, and successful requests do not qualify on their own.
 - Traefik source attribution uses `ClientAddr`. A Cloudflare visitor header is accepted only when the connection peer belongs to a published Cloudflare CIDR. Keep the CIDR snapshot in `traefik.py` current. Cloudflare edge addresses, non-public IPs, and HTTP/3 records are excluded.

@@ -20,3 +20,4 @@ class Candidate:
     preview: bool
     attempts: int
     scenario: str | None = None
+    categories: tuple[int, ...] = (21,)

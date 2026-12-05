@@ -9,9 +9,11 @@ services:
     environment:
       STATE_DIR: /data
       REPORT_MODE: ${REPORT_MODE:-dry-run}
+      REPORT_DAILY_LIMIT: ${REPORT_DAILY_LIMIT:-}
       ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
       CROWDSEC_WEBHOOK_TOKEN: ${CROWDSEC_WEBHOOK_TOKEN:?Set the shared CrowdSec webhook token}
       CROWDSEC_MACHINES: ${CROWDSEC_MACHINES:?Set approved CrowdSec machine names}
+      CROWDSEC_LIVE_SCENARIOS: ${CROWDSEC_LIVE_SCENARIOS-crowdsecurity/http-sensitive-files crowdsecurity/http-path-traversal-probing}
       NETBIRD_URL: ${NETBIRD_URL:-}
       NETBIRD_TOKEN: ${NETBIRD_TOKEN:-}
     volumes:

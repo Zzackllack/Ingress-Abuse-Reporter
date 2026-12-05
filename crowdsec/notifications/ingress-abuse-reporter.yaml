@@ -5,6 +5,9 @@ format: |
   {{ . | toJson }}
 url: http://ingress-abuse-reporter:8081/v1/crowdsec/alerts
 method: POST
+group_threshold: 1
+timeout: 10s
+max_retry: 3
 headers:
   Authorization: Bearer REPLACE_WITH_SHARED_INGRESS_ABUSE_TOKEN
   Content-Type: application/json

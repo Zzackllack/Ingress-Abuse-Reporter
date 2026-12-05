@@ -8,7 +8,6 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .models import Candidate
 
 REPORT_URL = "https://api.abuseipdb.com/api/v2/report"
-WEB_APP_ATTACK = 21
 
 
 class ReportError(Exception):
@@ -26,20 +25,23 @@ class NoRedirect(HTTPRedirectHandler):
 
 def describe(candidate: Candidate) -> str:
     observed_at = datetime.fromtimestamp(candidate.observed_at, UTC).isoformat(timespec="seconds")
+    # Keep comments useful but prevent control characters or unexpectedly large data
+    # from entering a report body if the local queue is edited or corrupted.
+    indicators = "".join(char for char in candidate.indicators if char.isprintable())[:240]
     if candidate.scenario:
         return (
-            f"CrowdSec detected {candidate.indicators} in Traefik access logs. "
-            f"Verified HTTP requests retained in the alert: {candidate.hits}. "
+            f"CrowdSec detected {indicators} in Traefik access logs. "
+            f"Verified HTTP requests retained in the alert: {max(0, candidate.hits)}. "
             f"Alert ended: {observed_at}."
         )
     return (
-        f"Observed {candidate.hits} rejected HTTP requests probing for sensitive files "
-        f"in a 10-minute window. Indicators: {candidate.indicators}. "
+        f"Observed {max(0, candidate.hits)} rejected HTTP requests probing for sensitive files "
+        f"in a 10-minute window. Indicators: {indicators}. "
         f"Most recent request: {observed_at}."
     )
 
 
-def _retry_after(value: str | None) -> int:
+def _retry_after(value: str | None, reset: str | None = None) -> int:
     if value:
         try:
             seconds = int(value)
@@ -49,6 +51,11 @@ def _retry_after(value: str | None) -> int:
             except (TypeError, ValueError, OverflowError):
                 seconds = 0
         return max(900, seconds)
+    if reset:
+        try:
+            return max(900, int(reset) - int(datetime.now(UTC).timestamp()))
+        except ValueError:
+            pass
     return 3600
 
 
@@ -60,10 +67,18 @@ class Reporter:
     def send(self, candidate: Candidate) -> None:
         if candidate.preview:
             raise ValueError("a preview candidate cannot be submitted")
+        categories = candidate.categories
+        if (
+            not categories
+            or len(categories) > 30
+            or any(type(category) is not int or not 1 <= category <= 23 for category in categories)
+            or len(set(categories)) != len(categories)
+        ):
+            raise ValueError("candidate categories must be unique AbuseIPDB category IDs 1–23")
         body = urlencode(
             {
                 "ip": candidate.ip,
-                "categories": WEB_APP_ATTACK,
+                "categories": ",".join(str(category) for category in categories),
                 "comment": describe(candidate),
                 "timestamp": datetime.fromtimestamp(candidate.observed_at, UTC).isoformat(
                     timespec="seconds"
@@ -91,7 +106,9 @@ class Reporter:
         except HTTPError as error:
             status = error.code
             if status in {401, 403, 429}:
-                delay = _retry_after(error.headers.get("Retry-After"))
+                delay = _retry_after(
+                    error.headers.get("Retry-After"), error.headers.get("X-RateLimit-Reset")
+                )
                 raise ReportError(f"AbuseIPDB HTTP {status}", delay=delay, pause=True) from None
             delay = 900 * (2**candidate.attempts) if status >= 500 else None
             raise ReportError(f"AbuseIPDB HTTP {status}", delay=delay) from None
