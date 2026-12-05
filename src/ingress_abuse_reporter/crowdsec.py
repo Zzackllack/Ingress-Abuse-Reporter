@@ -14,7 +14,8 @@ from typing import cast
 
 from .crowdsec_catalog import audit_scenario, verified_revision
 from .crowdsec_rules import REPORT_RULES
-from .detection import WINDOW_SECONDS, public_client_ip
+from .detection import WINDOW_SECONDS, probe_target, public_client_ip
+from .evidence import summarize_http
 from .models import Candidate
 from .store import Store
 from .traefik import is_tcp_http, verified_client
@@ -98,8 +99,12 @@ def assess_alert(
         return AlertAssessment(key, "missing-evidence")
     # CrowdSec stores a capped sample of alert events. Verify every retained
     # request against the alert IP; the public comment gives that sample count.
-    if not all(_matches_traefik_event(event, ip) for event in events):
-        return AlertAssessment(key, "unverified-evidence")
+    verified = []
+    for event in events:
+        metadata = _verified_traefik_metadata(event, ip)
+        if metadata is None:
+            return AlertAssessment(key, "unverified-evidence")
+        verified.append(metadata)
     revision_ok = scenario in DEFAULT_LIVE_SCENARIOS or verified_revision(
         scenario, alert.get("scenario_version"), alert.get("scenario_hash")
     )
@@ -110,7 +115,15 @@ def assess_alert(
         or alert.get("simulated") is not False
     )
     candidate = Candidate(
-        ip, observed_at, len(events), rule.description, preview, 0, scenario, rule.categories
+        ip,
+        observed_at,
+        len(events),
+        rule.description,
+        preview,
+        0,
+        scenario,
+        rule.categories,
+        _describe_evidence(verified, scenario),
     )
     if not revision_ok:
         return AlertAssessment(key, "revision-unverified", candidate)
@@ -145,24 +158,37 @@ def candidate_from_alert(
     return assess_alert(alert, machines, now, live=live).candidate
 
 
-def _matches_traefik_event(event: object, ip: str) -> bool:
+def _verified_traefik_metadata(event: object, ip: str) -> dict[str, object] | None:
     if not isinstance(event, dict) or not isinstance(event.get("meta"), list):
-        return False
+        return None
     metadata = {}
     required_keys = ("ingress_client_addr", "ingress_cf_connecting_ip", "ingress_request_protocol")
+    detail_keys = ("http_verb", "http_status", "http_path")
     for item in event["meta"]:
-        if not isinstance(item, dict) or item.get("key") not in required_keys:
+        if not isinstance(item, dict) or item.get("key") not in (*required_keys, *detail_keys):
             continue
         key = item["key"]
-        if key in metadata:
-            return False
-        metadata[key] = item.get("value")
+        if key in required_keys and key in metadata:
+            return None
+        metadata[key] = None if key in metadata else item.get("value")
     if not is_tcp_http(metadata.get("ingress_request_protocol")):
-        return False
+        return None
     client = verified_client(
         metadata.get("ingress_client_addr"), metadata.get("ingress_cf_connecting_ip")
     )
-    return client is not None and public_client_ip(str(client)) == ip
+    return metadata if client is not None and public_client_ip(str(client)) == ip else None
+
+
+def _describe_evidence(events: list[dict[str, object]], scenario: str) -> str:
+    details = summarize_http(
+        (event.get("http_verb"), event.get("http_status"), 1) for event in events
+    )
+    if scenario == "crowdsecurity/http-sensitive-files":
+        # Publish known target types. Paths can contain secrets even without a query string.
+        targets = {target for event in events if (target := probe_target(event.get("http_path")))}
+        if targets:
+            return f"Known targets: {', '.join(sorted(targets))}. {details}".rstrip()
+    return details
 
 
 class CrowdSecServer(HTTPServer):

@@ -3,11 +3,27 @@
 This allowlist applies to exact runtime scenario names supplied by the pinned
 `crowdsecurity/traefik` collection at Hub revision
 `7f790e23f85e8d919d755d0ad6ef60a447d58006`. A report requires an attributed
-original client IP and matching Traefik TCP evidence on every retained event. The report includes the alert
-end time and the retained event count. `minimum_events` is the minimum number
+original client IP and matching Traefik TCP evidence on every retained event.
+`minimum_events` is the minimum number
 of retained events required in addition to the scenario’s own threshold.
 
-The report describes a request matching a probe signature. The description stays valid even when the targeted product is absent.
+## Public report
+
+The reporter submits the verified client IP, category IDs, the alert end time
+in UTC, and a branded comment. Example for a sensitive-file alert (category 21).
+
+> Automated report by Ingress Abuse Reporter. CrowdSec flagged probing for
+> sensitive files in Traefik access logs. The alert retained 1 verified HTTP
+> request. Known targets: environment file. Observed methods: GET (1).
+> Observed response codes: 404 (1). Alert ended at 2027-01-15 08:00:00 UTC.
+
+The request count describes the events CrowdSec retained in the alert. Method
+and response counts cover the entries with valid metadata. Sensitive-file
+targets use fixed labels for known patterns. Comments contain the signature
+description and these summaries. Hostnames, full paths, query strings, and
+payloads stay private. The description stays valid even when the targeted
+product is absent. AbuseIPDB derives reporter attribution from the API key's
+account. The project name appears in the comment.
 
 ## Eligible for live reporting
 

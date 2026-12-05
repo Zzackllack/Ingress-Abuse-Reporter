@@ -21,17 +21,20 @@ PROBES = {
 def indicator_for(observation: Observation) -> tuple[str, str] | None:
     if observation.method not in {"GET", "HEAD"} or not 400 <= observation.status < 500:
         return None
-    if not observation.path.startswith("/") or observation.path.startswith("//"):
-        return None
-
     ip = public_client_ip(observation.ip)
     if ip is None:
         return None
+    target = probe_target(observation.path)
+    return (ip, target) if target else None
 
-    path = unquote(observation.path.partition("?")[0]).lower()
+
+def probe_target(path: object) -> str | None:
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        return None
+    path = unquote(path.partition("?")[0]).lower()
     for indicator, pattern in PROBES.items():
         if pattern.search(path):
-            return ip, indicator
+            return indicator
     return None
 
 

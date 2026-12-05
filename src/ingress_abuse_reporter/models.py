@@ -21,3 +21,4 @@ class Candidate:
     attempts: int
     scenario: str | None = None
     categories: tuple[int, ...] = (21,)
+    http_details: str = ""

@@ -5,6 +5,7 @@ from pathlib import Path
 from threading import RLock
 
 from .detection import MIN_HITS, MIN_INDICATORS, WINDOW_SECONDS, indicator_for
+from .evidence import summarize_http
 from .models import Candidate, Observation
 
 DAY_SECONDS = 86_400
@@ -28,6 +29,7 @@ class Store:
                     source TEXT NOT NULL, event_id TEXT NOT NULL,
                     ip TEXT NOT NULL, indicator TEXT NOT NULL,
                     observed_at INTEGER NOT NULL, preview INTEGER NOT NULL,
+                    method TEXT, status INTEGER,
                     PRIMARY KEY (source, event_id)
                 );
                 CREATE INDEX IF NOT EXISTS observations_ip_time
@@ -39,6 +41,7 @@ class Store:
                     attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, finished INTEGER,
                     scenario TEXT,
                     categories TEXT NOT NULL DEFAULT '[21]',
+                    http_details TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (ip, preview)
                 );
                 CREATE TABLE IF NOT EXISTS submission_days (
@@ -50,16 +53,24 @@ class Store:
                     PRIMARY KEY (day, scenario, outcome)
                 );
                 """)
-            if not any(
-                row["name"] == "scenario" for row in self.db.execute("PRAGMA table_info(reports)")
-            ):
+            reports = {row["name"] for row in self.db.execute("PRAGMA table_info(reports)")}
+            if "scenario" not in reports:
                 self.db.execute("ALTER TABLE reports ADD COLUMN scenario TEXT")
-            if not any(
-                row["name"] == "categories" for row in self.db.execute("PRAGMA table_info(reports)")
-            ):
+            if "categories" not in reports:
                 self.db.execute(
                     "ALTER TABLE reports ADD COLUMN categories TEXT NOT NULL DEFAULT '[21]'"
                 )
+            if "http_details" not in reports:
+                self.db.execute(
+                    "ALTER TABLE reports ADD COLUMN http_details TEXT NOT NULL DEFAULT ''"
+                )
+            observations = {
+                row["name"] for row in self.db.execute("PRAGMA table_info(observations)")
+            }
+            if "method" not in observations:
+                self.db.execute("ALTER TABLE observations ADD COLUMN method TEXT")
+            if "status" not in observations:
+                self.db.execute("ALTER TABLE observations ADD COLUMN status INTEGER")
 
     def close(self) -> None:
         with self.lock:
@@ -101,8 +112,19 @@ class Store:
                     continue
                 ip, indicator = match
                 inserted = self.db.execute(
-                    "INSERT OR IGNORE INTO observations VALUES (?, ?, ?, ?, ?, ?)",
-                    (source, event_id, ip, indicator, observed_at, preview),
+                    """INSERT OR IGNORE INTO observations
+                           (source, event_id, ip, indicator, observed_at, preview, method, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        source,
+                        event_id,
+                        ip,
+                        indicator,
+                        observed_at,
+                        preview,
+                        observation.method,
+                        observation.status,
+                    ),
                 ).rowcount
                 if inserted:
                     self._queue_if_sustained(ip, preview, now)
@@ -110,15 +132,21 @@ class Store:
                 self._set_checkpoint(source, checkpoint)
 
     def _queue_if_sustained(self, ip: str, preview: bool, now: int) -> None:
+        window = (ip, preview, now - WINDOW_SECONDS)
         rows = self.db.execute(
             """SELECT indicator, COUNT(*) AS hits, MAX(observed_at) AS latest
                FROM observations WHERE ip = ? AND preview = ? AND observed_at >= ?
                GROUP BY indicator ORDER BY indicator""",
-            (ip, preview, now - WINDOW_SECONDS),
+            window,
         ).fetchall()
         hits = sum(row["hits"] for row in rows)
         if len(rows) < MIN_INDICATORS or hits < MIN_HITS:
             return
+        http_counts = self.db.execute(
+            """SELECT method, status, COUNT(*) FROM observations
+               WHERE ip = ? AND preview = ? AND observed_at >= ? GROUP BY method, status""",
+            window,
+        )
         self._queue_candidate(
             Candidate(
                 ip,
@@ -127,6 +155,7 @@ class Store:
                 ", ".join(row["indicator"] for row in rows),
                 preview,
                 0,
+                http_details=summarize_http(http_counts),
             ),
             now,
         )
@@ -181,12 +210,14 @@ class Store:
 
     def _queue_candidate(self, candidate: Candidate, now: int) -> int:
         return self.db.execute(
-            """INSERT INTO reports(ip, preview, observed_at, hits, indicators, due, scenario, categories)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO reports
+                   (ip, preview, observed_at, hits, indicators, due, scenario, categories, http_details)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(ip, preview) DO UPDATE SET
                    observed_at=excluded.observed_at, hits=excluded.hits,
                    indicators=excluded.indicators, due=excluded.due, attempts=0, finished=NULL,
-                   scenario=excluded.scenario, categories=excluded.categories
+                   scenario=excluded.scenario, categories=excluded.categories,
+                   http_details=excluded.http_details
                WHERE reports.finished <= ?""",
             (
                 candidate.ip,
@@ -197,6 +228,7 @@ class Store:
                 now,
                 candidate.scenario,
                 json.dumps(candidate.categories),
+                candidate.http_details,
                 now - DAY_SECONDS,
             ),
         ).rowcount
@@ -212,7 +244,8 @@ class Store:
             self.db.execute("DELETE FROM reports WHERE finished < ?", (now - 2 * DAY_SECONDS,))
             self.db.execute("DELETE FROM submission_days WHERE day < ?", (now // DAY_SECONDS - 2,))
             rows = self.db.execute(
-                """SELECT ip, observed_at, hits, indicators, preview, attempts, scenario, categories FROM reports
+                """SELECT ip, observed_at, hits, indicators, preview, attempts, scenario, categories,
+                          http_details FROM reports
                    WHERE due <= ? AND finished IS NULL AND (preview OR ?) ORDER BY due LIMIT 20""",
                 (now, live),
             ).fetchall()

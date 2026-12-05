@@ -69,7 +69,15 @@ class ReporterTest(unittest.TestCase):
         fields = parse_qs(request.data.decode())
         self.assertEqual(fields["ip"], [IP])
         self.assertEqual(fields["categories"], ["21"])
-        self.assertNotIn("secret=hidden", fields["comment"][0])
+        self.assertEqual(fields["timestamp"], ["2027-01-15T08:00:00+00:00"])
+        self.assertEqual(
+            fields["comment"][0],
+            "Automated report by Ingress Abuse Reporter. "
+            "Traefik logged 3 rejected HTTP requests probing for sensitive files within 10 minutes. "
+            "Known targets: Git metadata, WordPress configuration, environment file. "
+            "Observed methods: GET (3). Observed response codes: 404 (3). "
+            "Most recent request at 2027-01-15 08:00:00 UTC.",
+        )
         with closing(Store(self.path)) as reopened:
             self.assertEqual(reopened.checkpoint("traefik"), "cursor")
             shifted = [

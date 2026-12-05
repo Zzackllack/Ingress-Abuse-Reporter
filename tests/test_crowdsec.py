@@ -42,7 +42,9 @@ def alert(
                     {"key": "ingress_client_addr", "value": peer},
                     {"key": "ingress_cf_connecting_ip", "value": visitor},
                     {"key": "ingress_request_protocol", "value": protocol},
-                    {"key": "http_path", "value": "/.env?credential=fixture-only"},
+                    {"key": "http_path", "value": "/tenant-fixture/.env?credential=fixture-only"},
+                    {"key": "http_verb", "value": "GET"},
+                    {"key": "http_status", "value": "404"},
                 ]
             }
         ],
@@ -55,8 +57,29 @@ def test_verified_cloudflare_evidence_and_sanitized_comment():
     assert candidate.ip == IP
     assert candidate.hits == 1
     assert not candidate.preview
-    assert "probing for sensitive files" in describe(candidate)
-    assert "credential" not in describe(candidate)
+    assert describe(candidate) == (
+        "Automated report by Ingress Abuse Reporter. "
+        "CrowdSec flagged probing for sensitive files in Traefik access logs. "
+        "The alert retained 1 verified HTTP request. Known targets: environment file. "
+        "Observed methods: GET (1). Observed response codes: 404 (1). "
+        "Alert ended at 2027-01-15 08:00:00 UTC."
+    )
+
+
+def test_optional_evidence_counts_only_valid_unambiguous_metadata():
+    payload = alert()
+    payload["events"] += alert()["events"] + alert()["events"]
+    first, second, third = (event["meta"] for event in payload["events"])
+    first.append({"key": "http_verb", "value": "POST"})
+    second[-1]["value"] = "500 private-fixture"
+    third[-2]["value"] = "invalid-method"
+    candidate = candidate_from_alert(payload, MACHINES, NOW, live=True)
+    assert candidate is not None
+    assert candidate.hits == 3
+    assert candidate.http_details == (
+        "Known targets: environment file. Observed methods: GET (1). "
+        "Observed response codes: 404 (2)."
+    )
 
 
 def test_direct_visitor_ignores_forged_forwarded_header():
@@ -141,6 +164,8 @@ def test_webhook_authentication_and_durable_deduplication(tmp_path: Path):
                 assert json.loads(outcome[1]) == {"queued": expected_queued}
             candidates = store.due(int(time.time()), live=False)
             for candidate in candidates:
+                assert "Observed methods: GET (1)." in describe(candidate)
+                assert "Observed response codes: 404 (1)." in describe(candidate)
                 store.finish(candidate, int(time.time()))
     with closing(Store(path)) as restored:
         assert restored.due(int(time.time()), live=False) == []
@@ -165,6 +190,7 @@ def test_v01_database_is_upgraded_in_place(tmp_path: Path):
         [candidate] = store.due(NOW, live=False)
         assert candidate.scenario is None
         assert candidate.indicators == "Git metadata"
+        assert candidate.http_details == ""
 
 
 def test_all_traefik_cases_are_classified_with_distinct_observe_and_report_behavior():
@@ -202,6 +228,8 @@ def test_new_sqli_rule_requires_opt_in_and_verified_runtime_revision():
     opted_in = assess_alert(payload, MACHINES, NOW, live=True, live_scenarios=frozenset({name}))
     assert opted_in.candidate is not None and not opted_in.candidate.preview
     assert opted_in.candidate.categories == (16,)
+    assert "a SQL injection pattern in HTTP request arguments" in describe(opted_in.candidate)
+    assert "Known targets" not in describe(opted_in.candidate)
     payload["scenario_hash"] = "unexpected-digest"
     drifted = assess_alert(payload, MACHINES, NOW, live=True, live_scenarios=frozenset({name}))
     assert drifted.outcome == "revision-unverified"

@@ -8,6 +8,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .models import Candidate
 
 REPORT_URL = "https://api.abuseipdb.com/api/v2/report"
+REPORT_SIGNATURE = "Automated report by Ingress Abuse Reporter."
 
 
 class ReportError(Exception):
@@ -24,20 +25,28 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def describe(candidate: Candidate) -> str:
-    observed_at = datetime.fromtimestamp(candidate.observed_at, UTC).isoformat(timespec="seconds")
+    observed_at = datetime.fromtimestamp(candidate.observed_at, UTC).strftime(
+        "%Y-%m-%d %H:%M:%S UTC"
+    )
     # Keep comments useful but prevent control characters or unexpectedly large data
     # from entering a report body if the local queue is edited or corrupted.
     indicators = "".join(char for char in candidate.indicators if char.isprintable())[:240]
+    hits = max(0, candidate.hits)
+    requests = "request" if hits == 1 else "requests"
     if candidate.scenario:
-        return (
-            f"CrowdSec detected {indicators} in Traefik access logs. "
-            f"Verified HTTP requests retained in the alert: {max(0, candidate.hits)}. "
-            f"Alert ended: {observed_at}."
+        detection = (
+            f"CrowdSec flagged {indicators} in Traefik access logs. "
+            f"The alert retained {hits} verified HTTP {requests}."
         )
-    return (
-        f"Observed {max(0, candidate.hits)} rejected HTTP requests probing for sensitive files "
-        f"in a 10-minute window. Indicators: {indicators}. "
-        f"Most recent request: {observed_at}."
+        timing = f"Alert ended at {observed_at}."
+    else:
+        detection = (
+            f"Traefik logged {hits} rejected HTTP {requests} probing for sensitive files "
+            f"within 10 minutes. Known targets: {indicators}."
+        )
+        timing = f"Most recent request at {observed_at}."
+    return " ".join(
+        part for part in (REPORT_SIGNATURE, detection, candidate.http_details, timing) if part
     )
 
 
