@@ -21,7 +21,13 @@ Install `crowdsecurity/traefik` on the local agent after the central profiles ar
 
 ```sh
 sudo cscli collections install crowdsecurity/traefik
+# SSH brute-force reporting. cscli setup usually adds this already.
+sudo cscli collections install crowdsecurity/sshd
 ```
+
+The sshd collection reads `journalctl -u ssh.service`. With `cscli setup` the
+generated `acquis.d/setup.sshd.yaml` is enough; confirm it exists and that
+`cscli metrics show acquisition` shows reads after an SSH login attempt.
 
 Install [the acquisition file](acquis.d/traefik.yaml) in `/etc/crowdsec/acquis.d/` and [the IP parser](parsers/s02-enrich/ingress-abuse-traefik.yaml) in `/etc/crowdsec/parsers/s02-enrich/`. Adjust the acquisition path if Traefik logs to a different directory. Validate with `sudo crowdsec -t`, restart the local agent, and check `sudo cscli metrics show acquisition` for reads of the access log. Verify a known direct or Cloudflare request with `cscli explain`. If the central host also runs Traefik, enroll its local CrowdSec agent as well.
 
@@ -36,8 +42,8 @@ docker compose -f compose.crowdsec.yaml exec -T reporter \
   python -m ingress_abuse_reporter --crowdsec-catalog
 ```
 
-The stats are 14 UTC days of delivery counts by scenario and outcome. Webhook retries can count again. The audit table stores only dates, scenario names, reasons, and counts. The catalog lists every public Hub item in the pinned snapshot, the 50 Traefik runtime names, and the 33 [reviewed report rules](POLICY.md). Items outside those rules are observation-only. The public Hub inventory includes rule bundles, so bundled WAF subrules and private content are outside the item counts.
+The stats are 14 UTC days of delivery counts by scenario and outcome. Webhook retries can count again. The audit table stores only dates, scenario names, reasons, and counts. The catalog lists every public Hub item in the pinned snapshot, the 50 Traefik runtime names, and the 39 [reviewed report rules](POLICY.md): 33 HTTP and 6 SSH. Items outside those rules are observation-only. The public Hub inventory includes rule bundles, so bundled WAF subrules and private content are outside the item counts.
 
-Live reporting requires `REPORT_MODE=live` and `ABUSEIPDB_API_KEY`. `CROWDSEC_LIVE_SCENARIOS` is a space-separated list of exact runtime names. Its default selects the two original rules. Set it empty to keep all CrowdSec reports in preview. Added rules require explicit selection and a matching Hub version and digest. `revision-unverified` counts preview alerts whose installed rule has drifted or omitted revision evidence. Set `REPORT_DAILY_LIMIT` to cap this reporter's attempts per UTC day. An empty value follows AbuseIPDB's quota responses. Simulated alerts, NetBird events, and alerts from detectors without verified Traefik evidence stay out of public submissions.
+Live reporting requires `REPORT_MODE=live` and `ABUSEIPDB_API_KEY`. `CROWDSEC_LIVE_SCENARIOS` is a space-separated list of exact runtime names. Its default selects the two original rules. Set it empty to keep all CrowdSec reports in preview. Added rules require explicit selection and a matching Hub version and digest. `revision-unverified` counts preview alerts whose installed rule has drifted or omitted revision evidence. Set `REPORT_DAILY_LIMIT` to cap this reporter's attempts per UTC day. An empty value follows AbuseIPDB's quota responses. Simulated alerts, NetBird events, and alerts without verified Traefik or sshd evidence stay out of public submissions. SSH scenarios are opt-in like every other added rule; add e.g. `crowdsecurity/ssh-bf crowdsecurity/ssh-time-based-bf_user-enum` to the list.
 
 To reproduce the inventory from the pinned Hub source, run `uv run python tools/update_crowdsec_catalog.py --checkout /path/to/crowdsec-hub`. The tool verifies the revision, index digest, and indexed files. Re-review scenario semantics and regenerate the profile when changing the pin.

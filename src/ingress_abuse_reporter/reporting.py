@@ -34,10 +34,14 @@ def describe(candidate: Candidate) -> str:
     hits = max(0, candidate.hits)
     requests = "request" if hits == 1 else "requests"
     if candidate.scenario:
-        detection = (
-            f"Detected {indicators} in HTTP access logs. "
-            f"Evidence includes {hits} verified HTTP {requests}."
-        )
+        if candidate.scenario.startswith("crowdsecurity/ssh-"):
+            # The evidence summary already carries the verified event count.
+            detection = f"Detected {indicators}."
+        else:
+            detection = (
+                f"Detected {indicators} in HTTP access logs. "
+                f"Evidence includes {hits} verified HTTP {requests}."
+            )
         timing = f"Alert ended at {observed_at}."
     else:
         detection = (

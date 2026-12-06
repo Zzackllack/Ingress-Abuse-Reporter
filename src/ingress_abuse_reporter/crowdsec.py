@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import cast
 
 from .crowdsec_catalog import audit_scenario, verified_revision
-from .crowdsec_rules import REPORT_RULES
+from .crowdsec_rules import REPORT_RULES, ReportRule
 from .detection import WINDOW_SECONDS, probe_target, public_client_ip
 from .evidence import summarize_http
 from .models import Candidate
@@ -99,9 +99,10 @@ def assess_alert(
         return AlertAssessment(key, "missing-evidence")
     # CrowdSec stores a capped sample of alert events. Verify every retained
     # request against the alert IP; the public comment gives that sample count.
+    verify = _EVIDENCE_VERIFIERS[rule.evidence]
     verified = []
     for event in events:
-        metadata = _verified_traefik_metadata(event, ip)
+        metadata = verify(event, ip)
         if metadata is None:
             return AlertAssessment(key, "unverified-evidence")
         verified.append(metadata)
@@ -123,7 +124,7 @@ def assess_alert(
         0,
         scenario,
         rule.categories,
-        _describe_evidence(verified, scenario),
+        _describe_evidence(verified, scenario, rule, alert.get("meta")),
     )
     if not revision_ok:
         return AlertAssessment(key, "revision-unverified", candidate)
@@ -179,7 +180,79 @@ def _verified_traefik_metadata(event: object, ip: str) -> dict[str, object] | No
     return metadata if client is not None and public_client_ip(str(client)) == ip else None
 
 
-def _describe_evidence(events: list[dict[str, object]], scenario: str) -> str:
+def _verified_sshd_metadata(event: object, ip: str) -> dict[str, object] | None:
+    """Accept an sshd journal event only when sshd attributed it to `ip`.
+
+    sshd logs the kernel's peer address, so unlike Traefik there is no
+    forwarded header an attacker can rewrite. The account name is required as
+    corroboration but never leaves the process; see _describe_evidence.
+    """
+    if not isinstance(event, dict) or not isinstance(event.get("meta"), list):
+        return None
+    required_keys = ("log_type", "service", "source_ip", "target_user")
+    metadata: dict[str, object] = {}
+    for item in event["meta"]:
+        if not isinstance(item, dict) or item.get("key") not in required_keys:
+            continue
+        key = item["key"]
+        if key in metadata:
+            return None
+        metadata[key] = item.get("value")
+    if len(metadata) != len(required_keys):
+        return None
+    if metadata["service"] != "ssh" or metadata["log_type"] != "ssh_failed-auth":
+        return None
+    if metadata["source_ip"] != ip:
+        return None
+    user = metadata["target_user"]
+    if not isinstance(user, str) or not user.strip() or len(user) > 128:
+        return None
+    return metadata
+
+
+_EVIDENCE_VERIFIERS = {
+    "traefik-http": _verified_traefik_metadata,
+    "sshd": _verified_sshd_metadata,
+}
+
+
+def _distinct_accounts(events: list[dict[str, object]], alert_meta: object) -> int:
+    """Count guessed account names without publishing any of them.
+
+    CrowdSec caps the retained event sample, so the alert-level target_user
+    meta is the better source when a scenario aggregated more failures.
+    """
+    accounts = {event.get("target_user") for event in events}
+    if isinstance(alert_meta, list):
+        for item in alert_meta:
+            if not isinstance(item, dict) or item.get("key") != "target_user":
+                continue
+            value = item.get("value")
+            try:
+                names = json.loads(value) if isinstance(value, str) else value
+            except ValueError:
+                continue
+            if isinstance(names, list):
+                accounts |= {name for name in names[:64] if isinstance(name, str) and name.strip()}
+    return len(accounts)
+
+
+def _describe_evidence(
+    events: list[dict[str, object]],
+    scenario: str,
+    rule: ReportRule,
+    alert_meta: object = None,
+) -> str:
+    if rule.evidence == "sshd":
+        # Usernames stay private: a guessed name can still be a real account.
+        accounts = _distinct_accounts(events, alert_meta)
+        count = len(events)
+        event_word = "event" if count == 1 else "events"
+        account_word = "account name" if accounts == 1 else "account names"
+        return (
+            f"Observed {count} verified failed SSH authentication {event_word} "
+            f"against {accounts} distinct {account_word}."
+        )
     details = summarize_http(
         (event.get("http_verb"), event.get("http_status"), 1) for event in events
     )

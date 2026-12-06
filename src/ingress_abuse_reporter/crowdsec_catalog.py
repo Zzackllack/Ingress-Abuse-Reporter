@@ -53,7 +53,13 @@ def render_profiles(machines: frozenset[str]) -> str:
     if not machines:
         raise ValueError("configure at least one CrowdSec machine with CROWDSEC_MACHINES")
     machines_expr = "Alert.MachineID in " + json.dumps(sorted(machines))
-    scenarios = sorted(set(inventory()["traefik_scenarios"]) | REPORT_RULES.keys())
+    # Only Traefik alerts break here, after notifying the reporter. SSH alerts
+    # must fall through this profile so the default remediation profiles keep
+    # banning them; the audit profile below notifies the reporter on the way.
+    scenarios = sorted(
+        set(inventory()["traefik_scenarios"])
+        | {name for name, rule in REPORT_RULES.items() if rule.evidence == "traefik-http"}
+    )
     from_traefik = 'any(Alert.Events, {any(.Meta, {.Key == "ingress_request_protocol"})})'
     observe_filter = (
         f"{machines_expr} && (Alert.GetScenario() in {json.dumps(scenarios)} || {from_traefik})"

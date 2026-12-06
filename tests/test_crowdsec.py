@@ -51,6 +51,47 @@ def alert(
     }
 
 
+def ssh_alert(
+    *,
+    now=NOW,
+    source=IP,
+    machine="edge-01",
+    scenario="crowdsecurity/ssh-bf",
+    simulated=False,
+    users=("deploy",),
+    service="ssh",
+    log_type="ssh_failed-auth",
+    source_ip=None,
+):
+    return {
+        "machine_id": machine,
+        "scenario": scenario,
+        "source": {"scope": "Ip", "ip": source},
+        "stop_at": datetime.fromtimestamp(now, UTC).isoformat(),
+        "simulated": simulated,
+        "events": [
+            {
+                "meta": [
+                    {"key": "service", "value": service},
+                    {"key": "log_type", "value": log_type},
+                    {"key": "source_ip", "value": source_ip or source},
+                    {"key": "target_user", "value": user},
+                    {"key": "machine", "value": "fixture-host"},
+                ]
+            }
+            for user in users
+        ],
+    }
+
+
+def with_ssh_revision(payload: dict, scenario: str = "crowdsecurity/ssh-bf") -> dict:
+    from ingress_abuse_reporter.crowdsec_catalog import inventory
+
+    data = inventory()
+    item = data["scenario_versions"][data["scenario_ids"][scenario]]
+    return {**payload, "scenario_version": item["version"], "scenario_hash": item["digest"]}
+
+
 def test_verified_cloudflare_evidence_and_sanitized_comment():
     candidate = candidate_from_alert(alert(), MACHINES, NOW, live=True)
     assert candidate is not None
@@ -200,7 +241,9 @@ def test_all_traefik_cases_are_classified_with_distinct_observe_and_report_behav
 
     data = inventory()
     traefik = set(data["traefik_scenarios"])
-    assert REPORT_RULES.keys() < traefik
+    http_rules = {name for name, rule in REPORT_RULES.items() if rule.evidence == "traefik-http"}
+    assert http_rules < traefik
+    assert not {name for name, rule in REPORT_RULES.items() if rule.evidence == "sshd"} & traefik
     for name in traefik:
         result = assess_alert(alert(scenario=name), MACHINES, NOW, live=False)
         assert result.scenario == name
@@ -243,7 +286,8 @@ def test_new_sqli_rule_requires_opt_in_and_verified_runtime_revision():
         ({"kind": "cscli"}, "external-origin"),
         ({"decisions": [{"origin": "lists"}]}, "external-origin"),
         ({"kind": "waf"}, "other-detector"),
-        ({"scenario": "crowdsecurity/ssh-bf"}, "observation-only"),
+        ({"scenario": "crowdsecurity/ssh-generic-test"}, "observation-only"),
+        ({"scenario": "crowdsecurity/ssh-refused-conn"}, "observation-only"),
         ({"scenario": "custom/unknown"}, "observation-only"),
     ],
 )
@@ -253,6 +297,72 @@ def test_other_detectors_decisions_and_unknown_rules_are_audited(fields, expecte
     result = assess_alert({**alert(), **fields}, MACHINES, NOW, live=True)
     assert result.outcome == expected
     assert result.candidate is None
+
+
+def test_ssh_bruteforce_reports_with_categories_18_and_22_without_accounts():
+    from ingress_abuse_reporter.crowdsec import assess_alert
+
+    name = "crowdsecurity/ssh-bf"
+    payload = with_ssh_revision(ssh_alert(users=("alpha", "beta", "alpha")), name)
+    default = assess_alert(payload, MACHINES, NOW, live=True)
+    assert default.outcome == "preview"
+    assert default.candidate is not None and default.candidate.preview
+
+    result = assess_alert(payload, MACHINES, NOW, live=True, live_scenarios=frozenset({name}))
+    assert result.outcome == "eligible"
+    candidate = result.candidate
+    assert candidate is not None and not candidate.preview
+    assert candidate.categories == (18, 22)
+    assert candidate.hits == 3
+
+    comment = describe(candidate)
+    assert "Detected SSH brute-force login attempts." in comment
+    assert "3 verified failed SSH authentication events" in comment
+    assert "2 distinct account names" in comment
+    assert comment.count("failed SSH authentication") == 1
+    for account in ("alpha", "beta"):
+        assert account not in comment
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"service": "http"},
+        {"log_type": "ssh_success"},
+        {"source_ip": "198.51.100.9"},
+        {"users": ("",)},
+    ],
+)
+def test_unverified_ssh_evidence_is_discarded(override):
+    from ingress_abuse_reporter.crowdsec import assess_alert
+
+    payload = with_ssh_revision(ssh_alert(**override))
+    result = assess_alert(
+        payload,
+        MACHINES,
+        NOW,
+        live=True,
+        live_scenarios=frozenset({"crowdsecurity/ssh-bf"}),
+    )
+    assert result.outcome == "unverified-evidence"
+    assert result.candidate is None
+
+
+def test_duplicate_ssh_metadata_prevents_reporting():
+    payload = ssh_alert()
+    payload["events"][0]["meta"].append({"key": "source_ip", "value": IP})
+    assert candidate_from_alert(with_ssh_revision(payload), MACHINES, NOW, live=True) is None
+
+
+def test_generated_profile_keeps_ssh_out_of_the_break_profile():
+    from ingress_abuse_reporter.crowdsec_catalog import render_profiles
+
+    profiles = render_profiles(MACHINES)
+    observe = profiles.split("---\n")[0]
+    # SSH must not be matched by the break profile, or its alerts would skip
+    # the default remediation profiles in profiles.yaml.
+    assert "crowdsecurity/ssh-" not in observe
+    assert "Alert.MachineID in" in profiles.split("---\n")[1]
 
 
 def test_duplicate_evidence_metadata_prevents_reporting():

@@ -1,6 +1,6 @@
 # Ingress Abuse Reporter
 
-Read your own Traefik JSON access logs, identify repeated HTTP probes for sensitive files, and optionally submit the observed source IP to AbuseIPDB. The worker runs on Python 3.13 with SQLite and the standard library. Direct log mode needs no listener. CrowdSec mode uses a webhook on a private Docker network.
+Read your own Traefik JSON access logs or consume verified CrowdSec alerts, identify repeated HTTP probes and SSH brute force, and optionally submit the observed source IP to AbuseIPDB. The worker runs on Python 3.13 with SQLite and the standard library. Direct log mode needs no listener. CrowdSec mode uses a webhook on a private Docker network.
 
 ## Run with Docker Compose
 
@@ -25,7 +25,7 @@ The initial run starts at the end of `access.log`. To inspect a recent copy offl
 
 ## Use CrowdSec for detection
 
-Run a local CrowdSec agent on each Traefik host to read its access log and send alerts to a central CrowdSec API over a private network. The reporter classifies alerts against a pinned CrowdSec Hub inventory, keeps a local audit trail, and queues verified cases under an explicit live report policy. See [the CrowdSec setup](crowdsec/README.md) and [the scenario policy](crowdsec/POLICY.md).
+Run a local CrowdSec agent on each host to read its Traefik access log and sshd journal, and send alerts to a central CrowdSec API over a private network. The reporter classifies alerts against a pinned CrowdSec Hub inventory, keeps a local audit trail, and queues verified cases under an explicit live report policy. Traefik alerts are reported when the visitor attribution survives header checks; SSH brute force is reported from sshd's kernel-derived peer address, with category 18 and 22. See [the CrowdSec setup](crowdsec/README.md) and [the scenario policy](crowdsec/POLICY.md).
 
 ## Direct log detection and reporting
 

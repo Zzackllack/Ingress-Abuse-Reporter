@@ -1,6 +1,9 @@
-"""CrowdSec alerts safe to report from verified Traefik access evidence."""
+"""CrowdSec alerts safe to report from independently verified evidence."""
 
 from dataclasses import dataclass
+from typing import Literal
+
+Evidence = Literal["traefik-http", "sshd"]
 
 
 @dataclass(frozen=True)
@@ -8,6 +11,9 @@ class ReportRule:
     description: str
     categories: tuple[int, ...]
     minimum_events: int = 1
+    # Which verifier must accept every retained event. Traefik logs are
+    # attacker-influenced (forwarded headers), sshd journal entries are not.
+    evidence: Evidence = "traefik-http"
 
 
 REPORT_RULES: dict[str, ReportRule] = {
@@ -142,5 +148,37 @@ REPORT_RULES: dict[str, ReportRule] = {
     "crowdsecurity/CVE-2024-9474": ReportRule(
         description="Palo Alto PAN-OS CVE-2024-9474 probing",
         categories=(21,),
+    ),
+    # SSH authentication failures. AbuseIPDB 18 is Brute-Force, 22 is SSH.
+    # The runtime names come from the pinned crowdsecurity/sshd collection.
+    "crowdsecurity/ssh-bf": ReportRule(
+        description="SSH brute-force login attempts",
+        categories=(18, 22),
+        evidence="sshd",
+    ),
+    "crowdsecurity/ssh-bf_user-enum": ReportRule(
+        description="SSH brute-force attempts across multiple account names",
+        categories=(18, 22),
+        evidence="sshd",
+    ),
+    "crowdsecurity/ssh-slow-bf": ReportRule(
+        description="slow SSH brute-force login attempts",
+        categories=(18, 22),
+        evidence="sshd",
+    ),
+    "crowdsecurity/ssh-slow-bf_user-enum": ReportRule(
+        description="slow SSH brute-force attempts across multiple account names",
+        categories=(18, 22),
+        evidence="sshd",
+    ),
+    "crowdsecurity/ssh-time-based-bf": ReportRule(
+        description="short-burst SSH brute-force login attempts",
+        categories=(18, 22),
+        evidence="sshd",
+    ),
+    "crowdsecurity/ssh-time-based-bf_user-enum": ReportRule(
+        description="short-burst SSH brute-force attempts across multiple account names",
+        categories=(18, 22),
+        evidence="sshd",
     ),
 }
