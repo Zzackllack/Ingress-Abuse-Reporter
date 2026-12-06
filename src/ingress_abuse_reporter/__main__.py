@@ -12,9 +12,10 @@ from itertools import batched
 from pathlib import Path
 from threading import Event, Thread
 
-from .crowdsec import DEFAULT_LIVE_SCENARIOS, CrowdSecServer
+from .crowdsec import CrowdSecServer
 from .crowdsec_catalog import policy_catalog, render_profiles
 from .crowdsec_rules import REPORT_RULES
+from .live_scenarios import DEFAULT_LIVE_SCENARIOS, resolve_live_scenarios
 from .netbird import NetBirdError, NetBirdSource
 from .reporting import Reporter, ReportError, describe
 from .store import DAY_SECONDS, Store
@@ -48,16 +49,7 @@ class Settings:
         key = os.environ.get("ABUSEIPDB_API_KEY", "").strip()
         crowdsec_token = os.environ.get("CROWDSEC_WEBHOOK_TOKEN", "").strip()
         crowdsec_machines = frozenset(os.environ.get("CROWDSEC_MACHINES", "").split())
-        live_scenarios_env = os.environ.get("CROWDSEC_LIVE_SCENARIOS")
-        live_scenarios = (
-            DEFAULT_LIVE_SCENARIOS
-            if live_scenarios_env is None
-            else frozenset(live_scenarios_env.split())
-        )
-        if live_scenarios - REPORT_RULES.keys():
-            raise ValueError(
-                "CROWDSEC_LIVE_SCENARIOS contains a case outside the verified report policy"
-            )
+        live_scenarios = resolve_live_scenarios(os.environ.get("CROWDSEC_LIVE_SCENARIOS"))
         daily_limit_text = os.environ.get("REPORT_DAILY_LIMIT", "").strip()
         if daily_limit_text and (
             len(daily_limit_text) > 9
@@ -196,7 +188,11 @@ def serve(
     )
     next_poll = 0.0
     file_missing = False
-    LOG.info("running in %s mode", "live" if settings.live else "dry-run")
+    LOG.info(
+        "running in %s mode with %d live scenarios",
+        "live" if settings.live else "dry-run",
+        len(settings.crowdsec_live_scenarios),
+    )
     while not stop.is_set():
         now = datetime.now(UTC)
         timestamp = int(now.timestamp())
@@ -250,6 +246,11 @@ def main() -> int:
         action="store_true",
         help="print profiles for CROWDSEC_MACHINES",
     )
+    actions.add_argument(
+        "--live-scenarios",
+        action="store_true",
+        help="print the scenarios CROWDSEC_LIVE_SCENARIOS resolves to",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     stop = Event()
@@ -270,6 +271,20 @@ def main() -> int:
         if args.render_crowdsec_profiles:
             print(
                 render_profiles(frozenset(os.environ.get("CROWDSEC_MACHINES", "").split())), end=""
+            )
+            return 0
+        if args.live_scenarios:
+            raw = os.environ.get("CROWDSEC_LIVE_SCENARIOS")
+            expanded = resolve_live_scenarios(raw)
+            print(
+                json.dumps(
+                    {
+                        "source": raw if raw is not None else "default",
+                        "count": len(expanded),
+                        "scenarios": sorted(expanded),
+                    },
+                    indent=2,
+                )
             )
             return 0
         settings = Settings.from_env()

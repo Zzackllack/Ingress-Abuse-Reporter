@@ -16,18 +16,13 @@ from .crowdsec_catalog import audit_scenario, verified_revision
 from .crowdsec_rules import REPORT_RULES, ReportRule
 from .detection import WINDOW_SECONDS, probe_target, public_client_ip
 from .evidence import summarize_http
+from .live_scenarios import DEFAULT_LIVE_SCENARIOS
 from .models import Candidate
 from .store import Store
 from .traefik import is_tcp_http, verified_client
 
 LOG = logging.getLogger(__name__)
 ALERT_PATH = "/v1/crowdsec/alerts"
-DEFAULT_LIVE_SCENARIOS = frozenset(
-    {
-        "crowdsecurity/http-sensitive-files",
-        "crowdsecurity/http-path-traversal-probing",
-    }
-)
 LOCALLY_OBSERVED_KINDS = {"", "crowdsec"}  # CrowdSec 1.7 omits kind.
 EXTERNAL_DECISION_ORIGINS = {
     "capi",

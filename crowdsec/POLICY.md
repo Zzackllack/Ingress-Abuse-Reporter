@@ -50,8 +50,9 @@ category 16. SSH entries use category 18 (Brute-Force) and 22 (SSH). The exact
 strings are CrowdSec YAML `name` values, which are the runtime alert names and
 the keys used by `REPORT_RULES`. The two original HTTP scenarios are selected
 by default in live mode. Each additional case, including every SSH case,
-requires an explicit `CROWDSEC_LIVE_SCENARIOS` entry and an alert whose
-scenario version and digest match the pinned Hub index.
+requires selection through `CROWDSEC_LIVE_SCENARIOS` (an exact name, or the
+`all`, `http`, or `ssh` selector) and an alert whose scenario version and
+digest match the pinned Hub index.
 
 | Runtime scenario name | Category | Evidence rationale |
 | --- | ---: | --- |

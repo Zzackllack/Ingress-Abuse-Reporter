@@ -44,6 +44,24 @@ docker compose -f compose.crowdsec.yaml exec -T reporter \
 
 The stats are 14 UTC days of delivery counts by scenario and outcome. Webhook retries can count again. The audit table stores only dates, scenario names, reasons, and counts. The catalog lists every public Hub item in the pinned snapshot, the 50 Traefik runtime names, and the 39 [reviewed report rules](POLICY.md): 33 HTTP and 6 SSH. Items outside those rules are observation-only. The public Hub inventory includes rule bundles, so bundled WAF subrules and private content are outside the item counts.
 
-Live reporting requires `REPORT_MODE=live` and `ABUSEIPDB_API_KEY`. `CROWDSEC_LIVE_SCENARIOS` is a space-separated list of exact runtime names. Its default selects the two original rules. Set it empty to keep all CrowdSec reports in preview. Added rules require explicit selection and a matching Hub version and digest. `revision-unverified` counts preview alerts whose installed rule has drifted or omitted revision evidence. Set `REPORT_DAILY_LIMIT` to cap this reporter's attempts per UTC day. An empty value follows AbuseIPDB's quota responses. Simulated alerts, NetBird events, and alerts without verified Traefik or sshd evidence stay out of public submissions. SSH scenarios are opt-in like every other added rule; add e.g. `crowdsecurity/ssh-bf crowdsecurity/ssh-time-based-bf_user-enum` to the list.
+Live reporting requires `REPORT_MODE=live` and `ABUSEIPDB_API_KEY`. `CROWDSEC_LIVE_SCENARIOS` is a space-separated list; its tokens are:
+
+| Token | Expands to |
+| --- | --- |
+| unset | the two original HTTP rules |
+| empty string | nothing; every alert stays in preview |
+| `all` | every reviewed rule in `REPORT_RULES` (39 today: 33 HTTP, 6 SSH) |
+| `http` | the reviewed rules with Traefik HTTP evidence |
+| `ssh` | the reviewed rules with sshd evidence |
+| exact name | that one reviewed rule, e.g. `crowdsecurity/ssh-bf` |
+
+Tokens combine, so `ssh crowdsecurity/http-sensitive-files` selects the six SSH rules plus that one HTTP rule. Selectors only ever expand inside the reviewed allowlist: a Hub scenario that is not in `REPORT_RULES` is rejected instead of silently reported. Print the effective selection before deploying:
+
+```sh
+docker compose -f compose.crowdsec.yaml exec -T reporter \
+  python -m ingress_abuse_reporter --live-scenarios
+```
+
+Added rules still require a matching Hub version and digest. `revision-unverified` counts preview alerts whose installed rule has drifted or omitted revision evidence. Set `REPORT_DAILY_LIMIT` to cap this reporter's attempts per UTC day. An empty value follows AbuseIPDB's quota responses. Simulated alerts, NetBird events, and alerts without verified Traefik or sshd evidence stay out of public submissions.
 
 To reproduce the inventory from the pinned Hub source, run `uv run python tools/update_crowdsec_catalog.py --checkout /path/to/crowdsec-hub`. The tool verifies the revision, index digest, and indexed files. Re-review scenario semantics and regenerate the profile when changing the pin.
