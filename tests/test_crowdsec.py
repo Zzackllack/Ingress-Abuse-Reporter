@@ -348,6 +348,21 @@ def test_unverified_ssh_evidence_is_discarded(override):
     assert result.candidate is None
 
 
+def test_ssh_event_without_account_is_accepted_when_another_event_names_one():
+    from ingress_abuse_reporter.crowdsec import assess_alert
+
+    payload = with_ssh_revision(ssh_alert(users=("alpha", "beta", "gamma")))
+    payload["events"][0]["meta"] = [
+        item for item in payload["events"][0]["meta"] if item["key"] != "target_user"
+    ]
+    result = assess_alert(
+        payload, MACHINES, NOW, live=True, live_scenarios=frozenset({"crowdsecurity/ssh-bf"})
+    )
+    assert result.outcome == "eligible"
+    assert result.candidate is not None
+    assert "2 distinct account names" in describe(result.candidate)
+
+
 def test_duplicate_ssh_metadata_prevents_reporting():
     payload = ssh_alert()
     payload["events"][0]["meta"].append({"key": "source_ip", "value": IP})

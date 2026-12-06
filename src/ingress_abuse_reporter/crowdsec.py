@@ -106,6 +106,9 @@ def assess_alert(
         if metadata is None:
             return AlertAssessment(key, "unverified-evidence")
         verified.append(metadata)
+    if rule.evidence == "sshd" and not _distinct_accounts(verified, alert.get("meta")):
+        # Brute force without a single named account is not enough evidence.
+        return AlertAssessment(key, "unverified-evidence")
     revision_ok = scenario in DEFAULT_LIVE_SCENARIOS or verified_revision(
         scenario, alert.get("scenario_version"), alert.get("scenario_hash")
     )
@@ -189,23 +192,26 @@ def _verified_sshd_metadata(event: object, ip: str) -> dict[str, object] | None:
     """
     if not isinstance(event, dict) or not isinstance(event.get("meta"), list):
         return None
-    required_keys = ("log_type", "service", "source_ip", "target_user")
+    # Pre-auth events such as a closed connection can lack target_user, so the
+    # account name is corroboration rather than a per-event requirement.
+    watched_keys = ("log_type", "service", "source_ip", "target_user")
+    required_keys = ("log_type", "service", "source_ip")
     metadata: dict[str, object] = {}
     for item in event["meta"]:
-        if not isinstance(item, dict) or item.get("key") not in required_keys:
+        if not isinstance(item, dict) or item.get("key") not in watched_keys:
             continue
         key = item["key"]
         if key in metadata:
             return None
         metadata[key] = item.get("value")
-    if len(metadata) != len(required_keys):
+    if any(key not in metadata for key in required_keys):
         return None
     if metadata["service"] != "ssh" or metadata["log_type"] != "ssh_failed-auth":
         return None
     if metadata["source_ip"] != ip:
         return None
-    user = metadata["target_user"]
-    if not isinstance(user, str) or not user.strip() or len(user) > 128:
+    user = metadata.get("target_user")
+    if user is not None and (not isinstance(user, str) or len(user) > 128):
         return None
     return metadata
 
@@ -222,7 +228,11 @@ def _distinct_accounts(events: list[dict[str, object]], alert_meta: object) -> i
     CrowdSec caps the retained event sample, so the alert-level target_user
     meta is the better source when a scenario aggregated more failures.
     """
-    accounts = {event.get("target_user") for event in events}
+    accounts = {
+        user
+        for event in events
+        if isinstance(user := event.get("target_user"), str) and user.strip()
+    }
     if isinstance(alert_meta, list):
         for item in alert_meta:
             if not isinstance(item, dict) or item.get("key") != "target_user":
@@ -233,7 +243,11 @@ def _distinct_accounts(events: list[dict[str, object]], alert_meta: object) -> i
             except ValueError:
                 continue
             if isinstance(names, list):
-                accounts |= {name for name in names[:64] if isinstance(name, str) and name.strip()}
+                accounts |= {
+                    name
+                    for name in names[:64]
+                    if isinstance(name, str) and name.strip() and len(name) <= 128
+                }
     return len(accounts)
 
 
