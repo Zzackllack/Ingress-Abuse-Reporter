@@ -91,7 +91,7 @@ class Settings:
         if mode == "live" and start != "end":
             raise ValueError("live reporting cannot start by replaying a Traefik file")
         return cls(
-            Path(os.environ.get("STATE_DIR", "./data")),
+            Path(environ.get("STATE_DIR", "./data")),
             Path(traefik_log) if traefik_log else None,
             start == "end",
             netbird_url,
@@ -171,7 +171,7 @@ def process_reports(
                 f"local daily limit {daily_limit} reached; resets at {paused_until}",
             )
             LOG.info("local AbuseIPDB submission budget exhausted for the UTC day")
-            continue
+            break
         try:
             reporter.send(candidate)
         except ReportError as error:

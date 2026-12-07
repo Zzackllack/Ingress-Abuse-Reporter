@@ -162,3 +162,53 @@ def test_effective_policy_keeps_the_conservative_default():
     assert policy["live_scenarios"]["count"] == 2
     assert policy["daily_limit"] is None
     assert problems == []
+
+
+def test_settings_from_env_honors_the_passed_state_dir():
+    settings = Settings.from_env({"STATE_DIR": "/tmp/custom-state", "TRAEFIK_LOG": "/tmp/a.log"})
+    assert settings.state_dir == Path("/tmp/custom-state")
+
+
+def test_doctor_does_not_call_a_quiet_push_source_stale(tmp_path: Path):
+    path = tmp_path / "state.sqlite3"
+    with closing(Store(path)) as store:
+        store.queue_alerts([Candidate(IP, NOW, 3, "Git metadata", False, 0)], NOW)
+
+    report = doctor_report(path, {}, NOW + 7200)
+
+    assert not any(
+        "crowdsec has not ingested events recently" in item for item in report["warnings"]
+    )
+
+
+def test_doctor_rejects_a_file_that_is_not_a_database(tmp_path: Path):
+    path = tmp_path / "broken.sqlite3"
+    path.write_bytes(b"this is not a sqlite database")
+
+    report = doctor_report(path, {}, NOW)
+
+    assert report["database"] == {"path": str(path), "exists": True, "readable": False}
+    assert any("could not be opened read-only" in item for item in report["warnings"])
+
+
+def test_budget_exhaustion_is_recorded_once_per_pass(tmp_path: Path):
+    from unittest.mock import Mock
+
+    from ingress_abuse_reporter.__main__ import process_reports
+
+    path = tmp_path / "state.sqlite3"
+    with closing(Store(path)) as store:
+        store.queue_alerts(
+            [
+                Candidate("9.9.9.9", NOW, 3, "Git metadata", False, 0),
+                Candidate("8.8.4.4", NOW, 3, "Git metadata", False, 0),
+            ],
+            NOW,
+        )
+        process_reports(store, Mock(), NOW, daily_limit=1)
+        recorded = store.db.execute(
+            "SELECT count(*) FROM event_log WHERE kind = 'budget-exhausted'"
+        ).fetchone()[0]
+
+    assert recorded == 1
+

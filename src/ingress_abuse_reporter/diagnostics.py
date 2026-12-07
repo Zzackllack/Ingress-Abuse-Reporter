@@ -23,6 +23,8 @@ REPORT_REJECTIONS = (
     "source-error",
 )
 SYNTHETIC_CHECKPOINTS = frozenset({"report-pause", "report-budget"})
+# Push-based sources only update their row when a webhook arrives; silence is healthy.
+PUSH_SOURCES = frozenset({"crowdsec"})
 STALE_SOURCE_SECONDS = 900
 STUCK_REPORT_SECONDS = 3600
 
@@ -197,12 +199,15 @@ def report_history(path: Path, now: int, limit: int = 20) -> dict[str, object]:
 def _open_readonly(path: Path) -> sqlite3.Connection | None:
     if not path.exists():
         return None
+    db = None
     try:
         db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
         db.row_factory = sqlite3.Row
         db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         return db
     except sqlite3.Error:
+        if db is not None:
+            db.close()
         return None
 
 
@@ -432,6 +437,10 @@ def _runtime_warnings(
         last_error = source.get("last_error")
         if isinstance(last_error, str) and last_error:
             warnings.append(f"source {source.get('source')} last error: {last_error}")
+        if source.get("source") in PUSH_SOURCES:
+            # CrowdSec only touches its source row when a webhook arrives, so a
+            # quiet deployment must not look like a dead poller.
+            continue
         last_ingest = source.get("last_ingest_at")
         if isinstance(last_ingest, str):
             ingested_at = _parse_iso(last_ingest)
