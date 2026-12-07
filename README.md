@@ -36,6 +36,34 @@ Run a local CrowdSec agent on each host to read its Traefik access log and sshd 
 
 See the [AbuseIPDB report API](https://docs.abuseipdb.com/#report-endpoint), [reporting policy](https://www.abuseipdb.com/reporting-policy), [Cloudflare CIDRs](https://www.cloudflare.com/ips/), and [NetBird event API](https://docs.netbird.io/api/resources/events#list-all-reverse-proxy-access-logs).
 
+## Inspect a running deployment
+
+Both commands open the SQLite state read-only, take no worker lock, and print
+JSON. They are safe while the worker is running.
+
+```sh
+# Effective policy, source activity, rejection reasons, oldest pending report,
+# last provider acknowledgement, and the remaining local budget.
+STATE_DIR=./data uv run python -m ingress_abuse_reporter --doctor
+
+# Recent reports with why each one qualified and its last provider outcome.
+STATE_DIR=./data uv run python -m ingress_abuse_reporter --report-history --history-limit 20
+```
+
+Inside Compose, run them against the mounted state directory:
+
+```sh
+docker compose exec reporter python -m ingress_abuse_reporter --doctor
+docker compose exec reporter python -m ingress_abuse_reporter --report-history
+```
+
+`--doctor` answers "why did nothing happen?" by showing which sources last
+delivered events, which CrowdSec outcomes were rejected, whether the queue is
+stuck, whether reporting is paused, and how much of the daily AbuseIPDB budget
+is left. `--report-history` answers "why did this report go out?" by listing the
+matched scenario or probe indicators, the evidence summary, and the last
+acknowledgement or failure for each queued IP.
+
 ## Local verification
 
 ```sh
