@@ -5,6 +5,7 @@ import logging
 import os
 import signal
 import time
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ from threading import Event, Thread
 from .crowdsec import CrowdSecServer
 from .crowdsec_catalog import policy_catalog, render_profiles
 from .crowdsec_rules import REPORT_RULES
+from .diagnostics import doctor_report, report_history
 from .live_scenarios import DEFAULT_LIVE_SCENARIOS, resolve_live_scenarios
 from .netbird import NetBirdError, NetBirdSource
 from .reporting import Reporter, ReportError, describe
@@ -42,15 +44,16 @@ class Settings:
     daily_limit: int | None
 
     @classmethod
-    def from_env(cls) -> "Settings":
-        traefik_log = os.environ.get("TRAEFIK_LOG", "")
-        netbird_url = os.environ.get("NETBIRD_URL", "").strip()
-        netbird_token = os.environ.get("NETBIRD_TOKEN", "").strip()
-        key = os.environ.get("ABUSEIPDB_API_KEY", "").strip()
-        crowdsec_token = os.environ.get("CROWDSEC_WEBHOOK_TOKEN", "").strip()
-        crowdsec_machines = frozenset(os.environ.get("CROWDSEC_MACHINES", "").split())
-        live_scenarios = resolve_live_scenarios(os.environ.get("CROWDSEC_LIVE_SCENARIOS"))
-        daily_limit_text = os.environ.get("REPORT_DAILY_LIMIT", "").strip()
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> "Settings":
+        environ = os.environ if environ is None else environ
+        traefik_log = environ.get("TRAEFIK_LOG", "")
+        netbird_url = environ.get("NETBIRD_URL", "").strip()
+        netbird_token = environ.get("NETBIRD_TOKEN", "").strip()
+        key = environ.get("ABUSEIPDB_API_KEY", "").strip()
+        crowdsec_token = environ.get("CROWDSEC_WEBHOOK_TOKEN", "").strip()
+        crowdsec_machines = frozenset(environ.get("CROWDSEC_MACHINES", "").split())
+        live_scenarios = resolve_live_scenarios(environ.get("CROWDSEC_LIVE_SCENARIOS"))
+        daily_limit_text = environ.get("REPORT_DAILY_LIMIT", "").strip()
         if daily_limit_text and (
             len(daily_limit_text) > 9
             or not daily_limit_text.isascii()
@@ -58,8 +61,8 @@ class Settings:
         ):
             raise ValueError("REPORT_DAILY_LIMIT must be a non-negative integer")
         daily_limit = int(daily_limit_text) if daily_limit_text else None
-        mode = os.environ.get("REPORT_MODE", "dry-run")
-        start = os.environ.get("TRAEFIK_START", "end")
+        mode = environ.get("REPORT_MODE", "dry-run")
+        start = environ.get("TRAEFIK_START", "end")
         if mode not in {"dry-run", "live"}:
             raise ValueError("REPORT_MODE must be dry-run or live")
         if start not in {"end", "beginning"}:
@@ -88,7 +91,7 @@ class Settings:
         if mode == "live" and start != "end":
             raise ValueError("live reporting cannot start by replaying a Traefik file")
         return cls(
-            Path(os.environ.get("STATE_DIR", "./data")),
+            Path(environ.get("STATE_DIR", "./data")),
             Path(traefik_log) if traefik_log else None,
             start == "end",
             netbird_url,
@@ -149,27 +152,50 @@ def process_reports(
                 LOG.info(
                     "CrowdSec candidate retired after report policy change: %s", candidate.scenario
                 )
+                store.record_event(
+                    "report-retired",
+                    now,
+                    candidate.ip,
+                    f"{candidate.scenario} is no longer in the live report policy",
+                )
                 store.finish(candidate, now)
                 continue
         attempt_time = max(now, int(time.time()))
         if not store.reserve_submission(attempt_time, daily_limit, candidate=candidate):
             paused_until = (attempt_time // DAY_SECONDS + 1) * DAY_SECONDS
             store.save_checkpoint("report-budget", f"{daily_limit}:{paused_until}")
+            store.record_event(
+                "budget-exhausted",
+                attempt_time,
+                "",
+                f"local daily limit {daily_limit} reached; resets at {paused_until}",
+            )
             LOG.info("local AbuseIPDB submission budget exhausted for the UTC day")
-            continue
+            break
         try:
             reporter.send(candidate)
         except ReportError as error:
             LOG.warning("report deferred or rejected for %s: %s", candidate.ip, error)
             if error.delay is None:
+                store.record_event("provider-reject", attempt_time, candidate.ip, str(error))
                 store.finish(candidate, now)
                 continue
+            retry_detail = f"{error}; retry in {error.delay}s"
+            if error.pause:
+                retry_detail += " and pause other reports"
+            store.record_event("provider-defer", attempt_time, candidate.ip, retry_detail)
             store.retry(candidate, now, error.delay)
             if error.pause:
                 paused_until = now + error.delay
                 store.save_checkpoint("report-pause", str(paused_until))
         else:
             LOG.info("reported %s", candidate.ip)
+            store.record_event(
+                "provider-ack",
+                attempt_time,
+                candidate.ip,
+                candidate.scenario or "direct HTTP probe detection",
+            )
             store.finish(candidate, now)
 
 
@@ -217,6 +243,7 @@ def serve(
                 poll_netbird(netbird, store, now)
             except NetBirdError as error:
                 LOG.warning("NetBird poll failed: %s", error)
+                store.record_source_error("netbird", timestamp, str(error))
             next_poll = time.monotonic() + POLL_SECONDS
         process_reports(
             store,
@@ -234,12 +261,28 @@ def serve(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Watch HTTP ingress logs for sustained probing.")
     parser.add_argument("--once", action="store_true", help="process one batch and exit")
+    parser.add_argument(
+        "--history-limit",
+        type=int,
+        default=20,
+        help="number of reports to show with --report-history (default: 20)",
+    )
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument(
         "--crowdsec-catalog", action="store_true", help="print the pinned rule inventory as JSON"
     )
     actions.add_argument(
         "--crowdsec-stats", action="store_true", help="print retained alert delivery counts"
+    )
+    actions.add_argument(
+        "--doctor",
+        action="store_true",
+        help="print read-only policy, source, provider and budget diagnostics",
+    )
+    actions.add_argument(
+        "--report-history",
+        action="store_true",
+        help="print recent reports with their reason and last provider outcome",
     )
     actions.add_argument(
         "--render-crowdsec-profiles",
@@ -286,6 +329,16 @@ def main() -> int:
                     indent=2,
                 )
             )
+            return 0
+        if args.doctor or args.report_history:
+            state_dir = Path(os.environ.get("STATE_DIR", "./data"))
+            database = state_dir / "reporter.sqlite3"
+            now = int(time.time())
+            if args.doctor:
+                output = doctor_report(database, os.environ, now, validate=Settings.from_env)
+            else:
+                output = report_history(database, now, args.history_limit)
+            print(json.dumps(output, indent=2, sort_keys=True))
             return 0
         settings = Settings.from_env()
         if args.once and settings.crowdsec_token:

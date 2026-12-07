@@ -11,6 +11,9 @@ from .models import Candidate, Observation
 DAY_SECONDS = 86_400
 RETRY_LIMIT = 5
 AUDIT_DAYS = 14
+# Provider and source events are low volume but answer "what happened last?"
+# long after the 14-day CrowdSec audit and the 2-day report queue are pruned.
+EVENT_DAYS = 90
 SUBMISSION_HOLD_SECONDS = 900
 
 
@@ -52,6 +55,19 @@ class Store:
                     deliveries INTEGER NOT NULL,
                     PRIMARY KEY (day, scenario, outcome)
                 );
+                CREATE TABLE IF NOT EXISTS source_state (
+                    source TEXT PRIMARY KEY,
+                    last_event_at INTEGER,
+                    last_accepted_at INTEGER,
+                    last_ingest_at INTEGER NOT NULL,
+                    last_error TEXT
+                );
+                CREATE TABLE IF NOT EXISTS event_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    at INTEGER NOT NULL, kind TEXT NOT NULL,
+                    subject TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS event_log_at ON event_log (at);
                 """)
             reports = {row["name"] for row in self.db.execute("PRAGMA table_info(reports)")}
             if "scenario" not in reports:
@@ -93,6 +109,57 @@ class Store:
             (source, checkpoint),
         )
 
+    def _touch_source(
+        self,
+        source: str,
+        last_event_at: int | None,
+        last_accepted_at: int | None,
+        now: int,
+        *,
+        error: str | None = None,
+    ) -> None:
+        if error is not None:
+            # A failed poll must not look like a fresh successful ingest.
+            self.db.execute(
+                """INSERT INTO source_state (source, last_ingest_at, last_error)
+                   VALUES (?, ?, ?) ON CONFLICT(source) DO UPDATE SET last_error=excluded.last_error""",
+                (source, now, _clean_detail(error)),
+            )
+            return
+        self.db.execute(
+            """INSERT INTO source_state
+                   (source, last_event_at, last_accepted_at, last_ingest_at, last_error)
+               VALUES (?, ?, ?, ?, NULL)
+               ON CONFLICT(source) DO UPDATE SET
+                   last_event_at = CASE WHEN excluded.last_event_at IS NULL
+                       THEN source_state.last_event_at
+                       ELSE max(coalesce(source_state.last_event_at,
+                                         excluded.last_event_at), excluded.last_event_at) END,
+                   last_accepted_at = CASE WHEN excluded.last_accepted_at IS NULL
+                       THEN source_state.last_accepted_at
+                       ELSE max(coalesce(source_state.last_accepted_at,
+                                         excluded.last_accepted_at), excluded.last_accepted_at) END,
+                   last_ingest_at = excluded.last_ingest_at,
+                   last_error = NULL""",
+            (source, last_event_at, last_accepted_at, now),
+        )
+
+    def record_source_error(self, source: str, at: int, message: str) -> None:
+        with self.lock, self.db:
+            self._touch_source(source, None, None, at, error=message)
+            self._record_event("source-error", at, source, message)
+
+    def record_event(self, kind: str, at: int, subject: str = "", detail: str = "") -> None:
+        with self.lock, self.db:
+            self._record_event(kind, at, subject, detail)
+
+    def _record_event(self, kind: str, at: int, subject: str, detail: str) -> None:
+        self.db.execute(
+            "INSERT INTO event_log (at, kind, subject, detail) VALUES (?, ?, ?, ?)",
+            (at, kind, _clean_detail(subject), _clean_detail(detail)),
+        )
+        self.db.execute("DELETE FROM event_log WHERE at < ?", (at - EVENT_DAYS * DAY_SECONDS,))
+
     def ingest(
         self,
         source: str,
@@ -102,11 +169,16 @@ class Store:
         preview: bool,
         checkpoint: str | None = None,
     ) -> None:
+        latest_seen: int | None = None
+        latest_accepted: int | None = None
         with self.lock, self.db:
             for event_id, observation in events:
                 observed_at = int(observation.timestamp.timestamp())
                 if not now - WINDOW_SECONDS <= observed_at <= now + 30:
                     continue
+                latest_seen = (
+                    observed_at if latest_seen is None else max(latest_seen, observed_at)
+                )
                 match = indicator_for(observation)
                 if match is None:
                     continue
@@ -127,7 +199,11 @@ class Store:
                     ),
                 ).rowcount
                 if inserted:
+                    latest_accepted = (
+                        observed_at if latest_accepted is None else max(latest_accepted, observed_at)
+                    )
                     self._queue_if_sustained(ip, preview, now)
+            self._touch_source(source, latest_seen, latest_accepted, now)
             if checkpoint is not None:
                 self._set_checkpoint(source, checkpoint)
 
@@ -170,6 +246,7 @@ class Store:
         day = now // DAY_SECONDS
         with self.lock, self.db:
             queued = sum(self._queue_candidate(candidate, now) for candidate in candidates)
+            self._touch_source("crowdsec", now, now if queued else None, now)
             if outcomes:
                 self.db.executemany(
                     """INSERT INTO crowdsec_alert_audit VALUES (?, ?, ?, ?)
@@ -301,3 +378,10 @@ class Store:
                    WHERE ip = ? AND preview = ?""",
                 (now + delay, candidate.ip, candidate.preview),
             )
+
+
+def _clean_detail(value: object, limit: int = 300) -> str:
+    """Keep operator-facing event text bounded and free of control characters."""
+    text = "".join(char for char in str(value) if char.isprintable() or char == " ")
+    return text[:limit]
+
